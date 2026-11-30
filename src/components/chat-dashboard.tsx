@@ -1,6 +1,7 @@
 "use client";
 
 import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText, Flame,
@@ -47,6 +48,33 @@ type MessageView = Message & {
 type ChatStory = Story & { person: Profile; signedUrl: string | null };
 
 const QUICK_EMOJIS = ["😀", "😂", "🥹", "😍", "🔥", "💜", "👏", "✨", "👍", "❤️", "🎉", "🙏"];
+
+type ErrorBoundaryState = { hasError: boolean; error: Error | null };
+
+class MessageErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error("Ziza chat message error boundary caught:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="message-line own">
+          <div className="message-bubble deleted">
+            <p className="message-body">This message could not be displayed.</p>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function initials(name: string) {
   return name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? "").join("") || "Z";
@@ -1436,80 +1464,82 @@ export function ChatDashboard() {
                 const previous = messages[index - 1];
                 const showDate = !previous || new Date(previous.created_at).toDateString() !== new Date(message.created_at).toDateString();
                 return (
-                  <div key={message.tempId ?? message.id} className={`message-line ${isOwn ? "own" : "other"}`}>
-                    {!isOwn && <Avatar name={senderProfile.display_name} url={senderProfile.avatar_url} />}
-                    <div className="message-content">
-                      {showDate && <div className="feed-date">{new Date(message.created_at).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}</div>}
-                      {editingId === message.id ? (
-                        <form className="edit-message-form" onSubmit={(event) => { event.preventDefault(); void saveEdit(message.id); }}>
-                          <input value={editDraft} onChange={(event) => setEditDraft(event.target.value)} autoFocus />
-                          <button type="submit" className="icon-button" title="Save edit"><Check size={14} /></button>
-                          <button type="button" className="icon-button" title="Cancel edit" onClick={() => setEditingId("")}><X size={14} /></button>
-                        </form>
-                      ) : (
-                        <>
-                          <div className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}>
-                            {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
-                            {message.deleted_at ? <p className="message-body">This message was deleted</p>
-                              : message.type === "call" ? <p className="message-body">{message.body ?? "Call"}</p>
-                                : message.type === "image" ? (
-                                  <div className="message-media-wrapper">
-                                    {message.mediaUrl ? (
-                                      <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}>
-                                        <img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" onError={(event) => { event.currentTarget.style.display = "none"; }} />
-                                      </a>
-                                    ) : localPreviews.get(message.tempId ?? message.id) ? (
-                                      <div className="message-image-preview">
-                                        <img className="message-image" src={localPreviews.get(message.tempId ?? message.id)!} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" />
-                                        <span>Uploading…</span>
-                                      </div>
-                                    ) : (
-                                      <div className="message-placeholder">Image</div>
-                                    )}
-                                    {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
-                                  </div>
-                                ) : message.type === "video" ? (
-                                  <div className="message-media-wrapper">
-                                    {message.mediaUrl ? (
-                                      <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" onError={(event) => { event.currentTarget.style.display = "none"; }} /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
-                                    ) : localPreviews.get(message.tempId ?? message.id) ? (
-                                      <div className="message-image-preview"><video className="message-video" src={localPreviews.get(message.tempId ?? message.id)!} controls playsInline preload="metadata" /><span>Uploading…</span></div>
-                                    ) : (
-                                      <div className="message-placeholder">Video</div>
-                                    )}
-                                    {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
-                                  </div>
-                                ) : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} />
-                                  : message.type === "voice" && localPreviews.get(message.tempId ?? message.id) ? (
+                  <MessageErrorBoundary key={message.tempId ?? message.id}>
+                    <div className={`message-line ${isOwn ? "own" : "other"}`}>
+                      {!isOwn && <Avatar name={senderProfile.display_name} url={senderProfile.avatar_url} />}
+                      <div className="message-content">
+                        {showDate && <div className="feed-date">{new Date(message.created_at).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}</div>}
+                        {editingId === message.id ? (
+                          <form className="edit-message-form" onSubmit={(event) => { event.preventDefault(); void saveEdit(message.id); }}>
+                            <input value={editDraft} onChange={(event) => setEditDraft(event.target.value)} autoFocus />
+                            <button type="submit" className="icon-button" title="Save edit"><Check size={14} /></button>
+                            <button type="button" className="icon-button" title="Cancel edit" onClick={() => setEditingId("")}><X size={14} /></button>
+                          </form>
+                        ) : (
+                          <>
+                            <div className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}>
+                              {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
+                              {message.deleted_at ? <p className="message-body">This message was deleted</p>
+                                : message.type === "call" ? <p className="message-body">{message.body ?? "Call"}</p>
+                                  : message.type === "image" ? (
                                     <div className="message-media-wrapper">
-                                      <VoiceNotePlayer src={localPreviews.get(message.tempId ?? message.id)!} duration={message.duration_seconds ?? 0} onError={setError} />
-                                      <span>Uploading voice note…</span>
+                                      {message.mediaUrl ? (
+                                        <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}>
+                                          <img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" onError={(event) => { event.currentTarget.style.display = "none"; }} />
+                                        </a>
+                                      ) : localPreviews.get(message.tempId ?? message.id) ? (
+                                        <div className="message-image-preview">
+                                          <img className="message-image" src={localPreviews.get(message.tempId ?? message.id)!} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" />
+                                          <span>Uploading…</span>
+                                        </div>
+                                      ) : (
+                                        <div className="message-placeholder">Image</div>
+                                      )}
                                       {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
                                     </div>
-                                  ) : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
-                                    : message.type === "document" && localPreviews.get(message.tempId ?? message.id) ? (
+                                  ) : message.type === "video" ? (
+                                    <div className="message-media-wrapper">
+                                      {message.mediaUrl ? (
+                                        <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" onError={(event) => { event.currentTarget.style.display = "none"; }} /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
+                                      ) : localPreviews.get(message.tempId ?? message.id) ? (
+                                        <div className="message-image-preview"><video className="message-video" src={localPreviews.get(message.tempId ?? message.id)!} controls playsInline preload="metadata" /><span>Uploading…</span></div>
+                                      ) : (
+                                        <div className="message-placeholder">Video</div>
+                                      )}
+                                      {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                    </div>
+                                  ) : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} />
+                                    : message.type === "voice" && localPreviews.get(message.tempId ?? message.id) ? (
                                       <div className="message-media-wrapper">
-                                        <a className="message-file" href={localPreviews.get(message.tempId ?? message.id)} download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
-                                        <span>Uploading…</span>
+                                        <VoiceNotePlayer src={localPreviews.get(message.tempId ?? message.id)!} duration={message.duration_seconds ?? 0} onError={setError} />
+                                        <span>Uploading voice note…</span>
                                         {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
                                       </div>
-                                    ) : (
-                                      <p className="message-body">{message.body}</p>
-                                    )}
-                            <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className="message-ticks">{message.read ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
-                          </div>
-                          {isOwn && message.status === "failed" && <button className="message-retry" type="button" onClick={() => retryMessage(message)}>Failed to send · Retry</button>}
-                          {message.reactions.length > 0 && <div className="reaction-row">{Array.from(new Set(message.reactions.map((reaction) => reaction.emoji))).map((emoji) => <button className="reaction-chip" key={emoji} onClick={() => void toggleReaction(message, emoji)}>{emoji} {message.reactions.filter((reaction) => reaction.emoji === emoji).length}</button>)}</div>}
-                        </>
-                      )}
+                                    ) : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
+                                      : message.type === "document" && localPreviews.get(message.tempId ?? message.id) ? (
+                                        <div className="message-media-wrapper">
+                                          <a className="message-file" href={localPreviews.get(message.tempId ?? message.id)} download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
+                                          <span>Uploading…</span>
+                                          {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                        </div>
+                                      ) : (
+                                        <p className="message-body">{message.body}</p>
+                                      )}
+                              <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className="message-ticks">{message.read ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
+                            </div>
+                            {isOwn && message.status === "failed" && <button className="message-retry" type="button" onClick={() => retryMessage(message)}>Failed to send · Retry</button>}
+                            {message.reactions.length > 0 && <div className="reaction-row">{Array.from(new Set(message.reactions.map((reaction) => reaction.emoji))).map((emoji) => <button className="reaction-chip" key={emoji} onClick={() => void toggleReaction(message, emoji)}>{emoji} {message.reactions.filter((reaction) => reaction.emoji === emoji).length}</button>)}</div>}
+                          </>
+                        )}
+                      </div>
+                      {!message.deleted_at && message.status !== "sending" && message.status !== "failed" && <div className="message-actions">
+                        <button title="Reply" onClick={() => setReply(message)}><MessageCircle size={13} /></button>
+                        <button title="React" onClick={() => void toggleReaction(message, "💜")}><Smile size={13} /></button>
+                        {isOwn && <button title="Edit message" onClick={() => { setEditingId(message.id); setEditDraft(message.body ?? ""); }}><Sticker size={13} /></button>}
+                        {isOwn && <button title="Delete for everyone" onClick={() => void deleteMessage(message.id)}><X size={13} /></button>}
+                      </div>}
                     </div>
-                    {!message.deleted_at && message.status !== "sending" && message.status !== "failed" && <div className="message-actions">
-                      <button title="Reply" onClick={() => setReply(message)}><MessageCircle size={13} /></button>
-                      <button title="React" onClick={() => void toggleReaction(message, "💜")}><Smile size={13} /></button>
-                      {isOwn && <button title="Edit message" onClick={() => { setEditingId(message.id); setEditDraft(message.body ?? ""); }}><Sticker size={13} /></button>}
-                      {isOwn && <button title="Delete for everyone" onClick={() => void deleteMessage(message.id)}><X size={13} /></button>}
-                    </div>}
-                  </div>
+                  </MessageErrorBoundary>
                 );
               })}
             </div>
