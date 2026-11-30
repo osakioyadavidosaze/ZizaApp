@@ -447,3 +447,165 @@ body.light-theme .own .message-bubble { color: #fff; background: linear-gradient
   .chat-top-actions .icon-button:nth-last-child(2) { display: none; }
   .message-actions { gap: 0; }
 }
+
+/* === Ziza Obsidian & Neon-Violet Glassmorphism === */
+.message-bubble.own {
+  background: linear-gradient(135deg, #4a3a75 0%, #382d59 100%);
+  border-color: rgba(167, 139, 250, 0.15);
+  box-shadow: 0 4px 16px rgba(139, 92, 246, 0.12);
+}
+.message-bubble.other {
+  background: linear-gradient(135deg, #1a2336 0%, #141b2c 100%);
+  border-color: rgba(181, 190, 218, 0.08);
+}
+.message-image, .message-video {
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.message-line {
+  animation: message-fade-in 0.25s ease-out;
+}
+
+@keyframes message-fade-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.upload-progress {
+  margin-top: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.upload-progress-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #8b5cf6, #a78bfa);
+  border-radius: 2px;
+  transition: width 0.2s ease;
+}
+
+.message-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 120px;
+  min-height: 120px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.message-image-preview {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 120px;
+  min-height: 120px;
+  border-radius: 10px;
+  background: #070a10;
+  overflow: hidden;
+}
+.message-image-preview img, .message-image-preview video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.message-image-preview span {
+  position: absolute;
+  bottom: 6px;
+  left: 0;
+  right: 0;
+  color: #c0b9d1;
+  font-size: 9px;
+  background: rgba(7, 10, 16, 0.6);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.ziza-number-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid rgba(167, 139, 250, 0.25);
+  border-radius: 20px;
+  background: rgba(139, 92, 246, 0.1);
+  color: #c9b5ff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+.ziza-number-pill svg { width: 11px; height: 11px; }
+
+.voice-waveform {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  margin-left: 6px;
+}
+.voice-waveform bar {
+  display: inline-block;
+  width: 3px;
+  background: linear-gradient(180deg, #a78bfa, #8b5cf6);
+  border-radius: 2px;
+  animation: voice-bounce 1.2s ease-in-out infinite;
+}
+.voice-waveform bar:nth-child(2) { animation-delay: 0.15s; }
+.voice-waveform bar:nth-child(3) { animation-delay: 0.3s; }
+.voice-waveform bar:nth-child(4) { animation-delay: 0.45s; }
+.voice-waveform bar:nth-child(5) { animation-delay: 0.6s; }
+
+@keyframes voice-bounce {
+  0%, 100% { height: 4px; opacity: 0.4; }
+  50% { height: 20px; opacity: 1; }
+}
+
+.mobile-bottom-tabs {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: space-around;
+  align-items: center;
+  height: 60px;
+  border-top: 1px solid var(--line);
+  background: rgba(16, 23, 40, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  z-index: 50;
+  padding-bottom: calc(var(--safe-area-bottom) + 8px);
+}
+.mobile-bottom-tabs button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: #8d98b0;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 6px 8px;
+  border-radius: 10px;
+  transition: 0.2s ease;
+}
+.mobile-bottom-tabs button.active { color: #8b5cf6; background: rgba(139, 92, 246, 0.1); }
+.mobile-bottom-tabs button svg { width: 20px; height: 20px; }
+
+@media (min-width: 768px) {
+  .mobile-bottom-tabs { display: none; }
+}
+
+@media (max-width: 767px) {
+  .app-shell { padding-bottom: 70px; }
+  .call-media-grid { grid-template-columns: 1fr; }
+}

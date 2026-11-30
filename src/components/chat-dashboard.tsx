@@ -4,7 +4,7 @@ import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo,
 import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText, Flame,
-  ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus,
+  ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
   Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy,
 } from "lucide-react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
@@ -192,6 +192,8 @@ export function ChatDashboard() {
   const [voiceDraft, setVoiceDraft] = useState<File | null>(null);
   const [voiceDraftUrl, setVoiceDraftUrl] = useState<string | null>(null);
   const [publishingStory, setPublishingStory] = useState(false);
+  const [localPreviews, setLocalPreviews] = useState<Map<string, string>>(new Map());
+  const [uploadProgress, setUploadProgress] = useState<Map<string, number>>(new Map());
   const channelRef = useRef<RealtimeChannel | null>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -201,6 +203,7 @@ export function ChatDashboard() {
   const uploadedVoicePathsRef = useRef(new Set<string>());
   const voiceObjectUrlsRef = useRef(new Map<string, string>());
   const voiceDraftUrlRef = useRef<string | null>(null);
+  const localPreviewUrlsRef = useRef(new Set<string>());
   const discardRecordingRef = useRef(false);
   const recordTimer = useRef<number | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -293,6 +296,8 @@ export function ChatDashboard() {
     if (recorderRef.current?.state === "recording") recorderRef.current.stop();
     for (const url of voiceObjectUrlsRef.current.values()) URL.revokeObjectURL(url);
     if (voiceDraftUrlRef.current) URL.revokeObjectURL(voiceDraftUrlRef.current);
+    for (const url of localPreviewUrlsRef.current) URL.revokeObjectURL(url);
+    localPreviewUrlsRef.current.clear();
   }, []);
 
   const upsertMessage = useCallback((message: MessageView) => {
@@ -660,7 +665,10 @@ export function ChatDashboard() {
         }
       });
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") reloadDashboard();
+      if (document.visibilityState === "visible") {
+        reloadDashboard();
+        if (activeIdRef.current) void refreshMessages(activeIdRef.current);
+      }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
@@ -679,7 +687,7 @@ export function ChatDashboard() {
     if (isChatVisible()) void markConversationRead(activeId);
 
     const channel = supabase
-      .channel(`ziza:conversation:${activeId}`, { config: { private: true, presence: { key: currentUserId } } })
+      .channel(`ziza:conversation:${activeId}`, { config: { broadcast: { self: false }, presence: { key: currentUserId } } })
       .on("broadcast", { event: "typing" }, ({ payload }) => {
         const senderId = typeof payload?.user_id === "string" ? payload.user_id : "";
         if (senderId !== currentUserId) setTyping(Boolean(payload?.is_typing));
@@ -893,7 +901,12 @@ export function ChatDashboard() {
     setError("");
     upsertMessage(optimistic);
     updateConversationPreview(optimistic);
-    void persistMessage(optimistic);
+    try {
+      await persistMessage(optimistic);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not send the message.");
+      upsertMessage({ ...optimistic, status: "failed" });
+    }
   }
 
   function retryMessage(message: MessageView) {
@@ -905,15 +918,46 @@ export function ChatDashboard() {
     if (!supabase || !profile || !activeChat) return;
     setSending(true);
     setError("");
+    const tempId = crypto.randomUUID();
     const safeName = file.name.replace(/[^A-Za-z0-9._-]/g, "_").slice(-90) || "attachment";
     const path = `${activeChat.conversation.id}/${profile.id}/${crypto.randomUUID()}-${safeName}`;
-    const { error: uploadError } = await supabase.storage.from("chat-media").upload(path, file, { contentType: file.type || "application/octet-stream", upsert: false });
-    if (uploadError) {
+
+    const previewUrl = URL.createObjectURL(file);
+    localPreviewUrlsRef.current.add(previewUrl);
+    setLocalPreviews((current) => new Map(current).set(tempId, previewUrl));
+    setUploadProgress((current) => new Map(current).set(tempId, 0));
+
+    let uploadFile = file;
+    if (type === "image" && file.size > 256 * 1024) {
+      try {
+        uploadFile = await compressImage(file, 1600, 0.8);
+      } catch {
+        uploadFile = file;
+      }
+    }
+
+    try {
+      const { error: uploadError } = await supabase.storage.from("chat-media").upload(path, uploadFile, { contentType: uploadFile.type || "application/octet-stream", upsert: false });
+      if (uploadError) {
+        setUploadProgress((current) => new Map(current).set(tempId, 100));
+        setSending(false);
+        setError(uploadError.message);
+        URL.revokeObjectURL(previewUrl);
+        localPreviewUrlsRef.current.delete(previewUrl);
+        setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
+        return;
+      }
+    } catch (caught) {
+      setUploadProgress((current) => new Map(current).set(tempId, 100));
       setSending(false);
-      setError(uploadError.message);
+      setError(caught instanceof Error ? caught.message : "Upload failed.");
+      URL.revokeObjectURL(previewUrl);
+      localPreviewUrlsRef.current.delete(previewUrl);
+      setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
       return;
     }
-    const tempId = crypto.randomUUID();
+    setUploadProgress((current) => new Map(current).set(tempId, 100));
+
     const optimistic: MessageView = {
       id: tempId,
       tempId,
@@ -939,6 +983,10 @@ export function ChatDashboard() {
     updateConversationPreview(optimistic);
     await persistMessage(optimistic);
     setSending(false);
+    URL.revokeObjectURL(previewUrl);
+    localPreviewUrlsRef.current.delete(previewUrl);
+    setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
+    setUploadProgress((current) => { const next = new Map(current); next.delete(tempId); return next; });
   }
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -1021,7 +1069,7 @@ export function ChatDashboard() {
     setRecordSeconds(0);
   }
 
-  function sendVoiceNote() {
+  async function sendVoiceNote() {
     if (!supabase || !profile || !activeChat || !voiceDraft || !voiceDraftUrl) return;
     const tempId = crypto.randomUUID();
     const mediaPath = `${activeChat.conversation.id}/${profile.id}/${tempId}-${voiceDraft.name}`;
@@ -1055,7 +1103,12 @@ export function ChatDashboard() {
     setError("");
     upsertMessage(optimistic);
     updateConversationPreview(optimistic);
-    void persistMessage(optimistic);
+    try {
+      await persistMessage(optimistic);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not send the voice note.");
+      upsertMessage({ ...optimistic, status: "failed" });
+    }
   }
 
   async function shareVaultFile(file: VaultFile) {
@@ -1151,6 +1204,11 @@ export function ChatDashboard() {
       setMobileChatOpen(false);
       await loadDashboard();
     }
+  }
+
+  function closeMobileChat() {
+    mobileChatOpenRef.current = false;
+    setMobileChatOpen(false);
   }
 
   const [copied, setCopied] = useState(false);
@@ -1340,7 +1398,7 @@ export function ChatDashboard() {
               <button className="icon-button back-to-list" aria-label="Back to chats" onClick={() => { mobileChatOpenRef.current = false; setMobileChatOpen(false); }}><ArrowLeft size={18} /></button>
               <div className="chat-person">
                 <Avatar name={activeChat.title} url={activeChat.person.avatar_url} />
-                <div className="chat-person-copy"><strong>{activeChat.title}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> {formatZizaNumber(activeChat.person.ziza_number)}</>}</span></div>
+                <div className="chat-person-copy"><strong>{activeChat.title}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> <span className="ziza-number-pill"><Phone size={10} /> {formatZizaNumber(activeChat.person.ziza_number)}</span></>}</span></div>
               </div>
               <div className="chat-top-actions">
                 {streakState(activeChat.streak).count > 0 && <div className="chat-streak-pill"><Flame size={15} /><b>{streakState(activeChat.streak).count}</b><span>{streakState(activeChat.streak).warning ? "Expires soon" : "day streak"}</span></div>}
@@ -1381,11 +1439,50 @@ export function ChatDashboard() {
                             {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
                             {message.deleted_at ? <p className="message-body">This message was deleted</p>
                               : message.type === "call" ? <p className="message-body">{message.body ?? "Call"}</p>
-                                : message.type === "image" && message.mediaUrl ? <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}><img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} /></a>
-                                  : message.type === "video" && message.mediaUrl ? <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
-                                    : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} />
-                                      : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
-                                        : <p className="message-body">{message.body}</p>}
+                                : message.type === "image" ? (
+                                  <div className="message-media-wrapper">
+                                    {message.mediaUrl ? (
+                                      <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}>
+                                        <img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" onError={(event) => { event.currentTarget.style.display = "none"; }} />
+                                      </a>
+                                    ) : localPreviews.get(message.tempId ?? message.id) ? (
+                                      <div className="message-image-preview">
+                                        <img className="message-image" src={localPreviews.get(message.tempId ?? message.id)!} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" />
+                                        <span>Uploading…</span>
+                                      </div>
+                                    ) : (
+                                      <div className="message-placeholder">Image</div>
+                                    )}
+                                    {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                  </div>
+                                ) : message.type === "video" ? (
+                                  <div className="message-media-wrapper">
+                                    {message.mediaUrl ? (
+                                      <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" onError={(event) => { event.currentTarget.style.display = "none"; }} /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
+                                    ) : localPreviews.get(message.tempId ?? message.id) ? (
+                                      <div className="message-image-preview"><video className="message-video" src={localPreviews.get(message.tempId ?? message.id)!} controls playsInline preload="metadata" /><span>Uploading…</span></div>
+                                    ) : (
+                                      <div className="message-placeholder">Video</div>
+                                    )}
+                                    {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                  </div>
+                                ) : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} />
+                                  : message.type === "voice" && localPreviews.get(message.tempId ?? message.id) ? (
+                                    <div className="message-media-wrapper">
+                                      <VoiceNotePlayer src={localPreviews.get(message.tempId ?? message.id)!} duration={message.duration_seconds ?? 0} onError={setError} />
+                                      <span>Uploading voice note…</span>
+                                      {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                    </div>
+                                  ) : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
+                                    : message.type === "document" && localPreviews.get(message.tempId ?? message.id) ? (
+                                      <div className="message-media-wrapper">
+                                        <a className="message-file" href={localPreviews.get(message.tempId ?? message.id)} download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
+                                        <span>Uploading…</span>
+                                        {isOwn && message.status === "sending" && <div className="upload-progress"><div className="upload-progress-bar" style={{ width: `${uploadProgress.get(message.tempId ?? message.id) ?? 0}%` }} /></div>}
+                                      </div>
+                                    ) : (
+                                      <p className="message-body">{message.body}</p>
+                                    )}
                             <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className="message-ticks">{message.read ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
                           </div>
                           {isOwn && message.status === "failed" && <button className="message-retry" type="button" onClick={() => retryMessage(message)}>Failed to send · Retry</button>}
@@ -1458,6 +1555,17 @@ export function ChatDashboard() {
       {vaultShareOpen && <VaultShareDialog onClose={() => setVaultShareOpen(false)} onShare={(file) => void shareVaultFile(file)} />}
       {searchOpen && profile && <ContactSearchDialog onClose={() => setSearchOpen(false)} onContact={async (person) => { setSearchOpen(false); await openContact(person.id); }} onRequestSent={async () => { await loadDashboard(); }} />}
       {viewingStory && viewingStoryIndex !== null && <StoryViewer story={viewingStory} index={viewingStoryIndex} total={stories.length} onClose={() => setViewingStoryIndex(null)} onNavigate={moveStory} />}
+
+      {typeof window !== "undefined" && window.innerWidth <= 767 && (
+        <>
+          <nav className="mobile-bottom-tabs">
+            <button className={activeId ? "" : "active"} aria-label="Chats" onClick={closeMobileChat}><MessageCircle size={18} /><span>Chats</span></button>
+            <button aria-label="Vault" onClick={() => router.push("/vault")}><HardDrive size={18} /><span>Vault</span></button>
+            <button aria-label="Stories" onClick={() => router.push("/stories")}><Sparkles size={18} /><span>Stories</span></button>
+            <button aria-label="Settings" onClick={() => router.push("/settings")}><Settings2 size={18} /><span>Settings</span></button>
+          </nav>
+        </>
+      )}
     </main>
   );
 }

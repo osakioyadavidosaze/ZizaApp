@@ -144,16 +144,48 @@ export function CallControls({
     return peer;
   }, [changeStatus, closePeer, sendSignal]);
 
+  const [cameraBlocked, setCameraBlocked] = useState(false);
+  const [audioOnlyFallback, setAudioOnlyFallback] = useState(false);
+
   const getLocalStream = useCallback(async (nextMode: CallMode) => {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("Microphone and camera access is not available in this app.");
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: nextMode === "video" });
-    localStreamRef.current = stream;
-    modeRef.current = nextMode;
-    setMode(nextMode);
-    setMuted(false);
-    setCameraOn(nextMode === "video");
-    return stream;
-  }, []);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: nextMode === "video" });
+      localStreamRef.current = stream;
+      modeRef.current = nextMode;
+      setCameraOn(nextMode === "video");
+      setCameraBlocked(false);
+      setAudioOnlyFallback(false);
+      setMode(nextMode);
+      setMuted(false);
+      return stream;
+    } catch (caught) {
+      const error = caught as Error;
+      if (nextMode === "video" && error.name === "NotFoundError") {
+        setCameraBlocked(true);
+        setAudioOnlyFallback(true);
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          localStreamRef.current = stream;
+          modeRef.current = "audio";
+          setCameraOn(false);
+          setMode("audio");
+          setMuted(false);
+          return stream;
+        } catch (audioError) {
+          throw audioError as Error;
+        }
+      }
+      if (error.name === "NotAllowedError") {
+        onError("Microphone or camera access was blocked. Please allow permissions in your browser/device settings and try again.");
+      } else if (error.name === "NotFoundError") {
+        onError("No camera or microphone found on this device.");
+      } else {
+        onError(error.message);
+      }
+      throw error;
+    }
+  }, [onError]);
 
   const finishCall = useCallback(async (notifyPeers: boolean, writeHistory: boolean) => {
     const callId = callIdRef.current;
@@ -457,7 +489,7 @@ export function CallControls({
         <div className="call-overlay" role="dialog" aria-modal="true" aria-label="Voice and video call">
           <section className="call-card">
             <header className="call-card-head">
-              <div><span className="auth-kicker">{status === "ringing" ? "INCOMING CALL" : status === "connected" ? "CONNECTED" : "CALLING"}</span><h2>{status === "ringing" ? callerName : mode === "video" ? "Video call" : "Voice call"}</h2></div>
+              <div><span className="auth-kicker">{status === "ringing" ? "INCOMING CALL" : status === "connected" ? "CONNECTED" : "CALLING"}</span><h2>{status === "ringing" ? callerName : audioOnlyFallback ? "Voice call (no camera found)" : mode === "video" ? "Video call" : "Voice call"}</h2>{cameraBlocked && <span className="call-note" style={{ marginTop: 4, fontSize: 10, color: "#fb7185" }}>No camera found — running audio-only</span>}</div>
               <button className="icon-button" type="button" aria-label="Close call panel" onClick={() => void finishCall(true, initiatedRef.current)}><X size={17} /></button>
             </header>
             <div className="call-media-grid">

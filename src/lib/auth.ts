@@ -27,3 +27,6 @@ export const getSupabaseConfigError = (): string | null => {
   }
   return null;
 };
+
+export const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
