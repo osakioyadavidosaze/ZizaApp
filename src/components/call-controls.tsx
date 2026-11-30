@@ -284,16 +284,39 @@ export function CallControls({
   signalHandlerRef.current = (value) => { void handleSignal(value); };
 
   useEffect(() => {
-    const channel = supabase.channel(`ziza:call:${conversationId}`, { config: { private: true } })
-      .on("broadcast", { event: "signal" }, ({ payload }) => signalHandlerRef.current(payload))
-      .subscribe((nextStatus) => {
-        setChannelReady(nextStatus === "SUBSCRIBED");
-        if (nextStatus === "CHANNEL_ERROR" || nextStatus === "TIMED_OUT") onError("Call signaling is unavailable. Check your Supabase Realtime configuration.");
+    let retries = 0;
+    const maxRetries = 2;
+
+    const attempt = () => {
+      const channel = supabase.channel(`ziza:call:${conversationId}`, {
+        config: { broadcast: { self: false }, presence: { key: currentUserId } },
       });
-    channelRef.current = channel;
-    const peers = peersRef.current;
+      channelRef.current = channel;
+      channel
+        .on("broadcast", { event: "signal" }, ({ payload }) => signalHandlerRef.current(payload))
+        .subscribe((nextStatus) => {
+          if (nextStatus === "SUBSCRIBED") {
+            retries = 0;
+            setChannelReady(true);
+            return;
+          }
+          if (nextStatus === "CHANNEL_ERROR" || nextStatus === "TIMED_OUT") {
+            setChannelReady(false);
+            if (retries < maxRetries) {
+              retries += 1;
+              setTimeout(attempt, 1500);
+              return;
+            }
+            onError("Call signaling is unavailable. Check your Supabase Realtime configuration.");
+          }
+        });
+    };
+
+    attempt();
+
     return () => {
       if (callIdRef.current) sendSignal({ kind: "end", call_id: callIdRef.current, to_user_id: "*" });
+      const peers = peersRef.current;
       peers.forEach((peer) => {
         peer.ontrack = null;
         peer.onicecandidate = null;
@@ -305,10 +328,12 @@ export function CallControls({
       screenStreamRef.current?.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
       screenStreamRef.current = null;
-      channelRef.current = null;
-      void supabase.removeChannel(channel);
+      if (channelRef.current) {
+        void supabase.removeChannel(channelRef.current);
+        channelRef.current = null;
+      }
     };
-  }, [conversationId, onError, sendSignal, supabase]);
+  }, [conversationId, currentUserId, onError, sendSignal, supabase]);
 
   async function startCall(nextMode: CallMode) {
     if (!channelReady || statusRef.current !== "idle") return;
