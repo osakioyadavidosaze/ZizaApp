@@ -121,14 +121,16 @@ export function AuthScreen() {
         if (profileError) throw profileError;
         setNewProfile(profile);
       } else {
-        const response = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ identifier: identifier.trim(), password }),
+        const parsedUsername = usernameSchema.safeParse(identifier);
+        if (!parsedUsername.success) {
+          setError("Enter a valid username and password.");
+          return;
+        }
+        const { error: signInError } = await supabase.auth.signInWithPassword({
+          email: authAliasForUsername(parsedUsername.data),
+          password,
         });
-        const result: { error?: string } = await response.json();
-        if (!response.ok) throw new Error(result.error ?? "Unable to sign in.");
-        await supabase.auth.getSession();
+        if (signInError) throw new Error("Invalid username or password.");
         router.replace("/chat");
         router.refresh();
       }
@@ -210,8 +212,8 @@ export function AuthScreen() {
               </>
             ) : (
               <>
-                <label className="field-label" htmlFor="identifier">Username or Ziza Number</label>
-                <input id="identifier" autoComplete="username" placeholder="username or 000-000-0000" value={identifier} onChange={(event) => setIdentifier(event.target.value)} required />
+                <label className="field-label" htmlFor="identifier">Username</label>
+                <input id="identifier" autoComplete="username" placeholder="yourname" value={identifier} onChange={(event) => setIdentifier(event.target.value)} required />
                 <label className="field-label" htmlFor="password">Password</label>
                 <input id="password" type="password" autoComplete="current-password" placeholder="Your password" value={password} onChange={(event) => setPassword(event.target.value)} required />
               </>

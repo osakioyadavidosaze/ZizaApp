@@ -4,25 +4,32 @@ import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo,
 import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText, Flame,
-  ChevronLeft, ChevronRight, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus,
-  Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, X, Mic, Square, Copy,
+  ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus,
+  Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy,
 } from "lucide-react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { formatZizaNumber } from "@/lib/auth";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
-import type { Contact, Conversation, Message, Profile, Streak, Story } from "@/lib/database.types";
+import type { Contact, Conversation, Database, Message, Profile, Streak, Story } from "@/lib/database.types";
 import { ContactSearchDialog } from "@/components/contact-search-dialog";
 import { Avatar } from "@/components/ui/avatar";
 import { compressImage } from "@/lib/compress-image";
+import { VaultShareDialog } from "@/components/vault-share-dialog";
+import { CallControls } from "@/components/call-controls";
+import type { VaultFile } from "@/lib/database.types";
 
 type ChatMessage = Message & {
   tempId?: string;
   status?: "sending" | "sent" | "failed";
 };
 
+type ProfileRow = Database["public"]["Tables"]["profiles"]["Row"];
+
 type ChatView = {
   conversation: Conversation;
-  person: Profile;
+  person: ProfileRow;
+  members: ProfileRow[];
+  title: string;
   lastMessage: ChatMessage | null;
   streak: Streak | null;
   unread: number;
@@ -56,11 +63,15 @@ function isMessage(value: unknown): value is Message {
     && "reply_to_id" in value
     && (value.reply_to_id === null || typeof value.reply_to_id === "string")
     && "type" in value
-    && (value.type === "text" || value.type === "image" || value.type === "document" || value.type === "voice")
+    && (value.type === "text" || value.type === "image" || value.type === "document" || value.type === "voice" || value.type === "video" || value.type === "call")
     && "body" in value
     && (value.body === null || typeof value.body === "string")
     && "media_path" in value
     && (value.media_path === null || typeof value.media_path === "string")
+    && "media_bucket" in value
+    && (value.media_bucket === "chat-media" || value.media_bucket === "vault")
+    && "vault_file_id" in value
+    && (value.vault_file_id === null || typeof value.vault_file_id === "string")
     && "duration_seconds" in value
     && (value.duration_seconds === null || typeof value.duration_seconds === "number")
     && "created_at" in value
@@ -161,6 +172,12 @@ export function ChatDashboard() {
   const [listMode, setListMode] = useState<"chats" | "requests">("chats");
   const [realtimeRetry, setRealtimeRetry] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [vaultShareOpen, setVaultShareOpen] = useState(false);
+  const [groupCreateOpen, setGroupCreateOpen] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupSearch, setGroupSearch] = useState("");
+  const [selectedGroupContactIds, setSelectedGroupContactIds] = useState<string[]>([]);
+  const [groupContacts, setGroupContacts] = useState<ProfileRow[]>([]);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [reply, setReply] = useState<MessageView | null>(null);
@@ -208,7 +225,7 @@ export function ChatDashboard() {
   const currentUserHidesOnline = profile?.hide_online_status;
   const filteredChats = useMemo(() => {
     const query = filter.trim().toLowerCase();
-    return chats.filter((chat) => !query || chat.person.display_name.toLowerCase().includes(query) || chat.person.username.toLowerCase().includes(query));
+    return chats.filter((chat) => !query || chat.title.toLowerCase().includes(query) || chat.members.some((person) => person.username.toLowerCase().includes(query)));
   }, [chats, filter]);
   const storyGroups = useMemo(() => {
     const groups = new Map<string, ChatStory[]>();
@@ -314,7 +331,7 @@ export function ChatDashboard() {
     const [mediaRows, reactionResult, receiptResult] = await Promise.all([
       Promise.all(messageRows.map(async (message) => {
         if (!message.media_path) return [message.id, null] as const;
-        const { data, error: signedUrlError } = await supabase.storage.from("chat-media").createSignedUrl(message.media_path, 60 * 15);
+        const { data, error: signedUrlError } = await supabase.storage.from(message.media_bucket).createSignedUrl(message.media_path, 60 * 15);
         if (signedUrlError) throw signedUrlError;
         return [message.id, data?.signedUrl ?? null] as const;
       })),
@@ -436,6 +453,11 @@ export function ChatDashboard() {
     }
 
     const ownProfile = ownProfileResult.data;
+    if (!ownProfile) {
+      setError("Could not load your profile.");
+      setLoading(false);
+      return;
+    }
     setProfile(ownProfile);
     const relationships = [...(sentContactsResult.data ?? []), ...(receivedContactsResult.data ?? [])];
     const acceptedContacts = relationships.filter((contact) => contact.status === "accepted");
@@ -484,6 +506,10 @@ export function ChatDashboard() {
       return;
     }
     const profilesById = new Map((profilesResult.data ?? []).map((person) => [person.id, person]));
+    setGroupContacts([...new Set(acceptedContacts.map((contact) => contact.user_id === userId ? contact.contact_id : contact.user_id))]
+      .filter((contactId) => !blockedIds.has(contactId))
+      .map((contactId) => profilesById.get(contactId))
+      .filter((person) => person != null));
     const storyViews = await Promise.all((activeStoriesResult.data ?? []).map(async (story): Promise<ChatStory | null> => {
       const person = profilesById.get(story.user_id);
       if (!person) return null;
@@ -498,19 +524,25 @@ export function ChatDashboard() {
     setStories(storyViews.filter((story): story is ChatStory => story !== null).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()));
     const streakByConversation = new Map((streakRows ?? []).map((streak) => [streak.conversation_id, streak]));
     const chatsLoaded: ChatView[] = (conversationRows ?? []).flatMap((conversation) => {
-      const otherMember = allMembers.find((member) => member.conversation_id === conversation.id && member.user_id !== userId);
-      if (!otherMember || blockedIds.has(otherMember.user_id)) return [];
-      const person = profilesById.get(otherMember.user_id);
+      const otherPeople = allMembers.flatMap((member): ProfileRow[] => {
+        if (member.conversation_id !== conversation.id || member.user_id === userId || blockedIds.has(member.user_id)) return [];
+        const person = profilesById.get(member.user_id);
+        if (!person) return [];
+        return [person];
+      });
+      const person = otherPeople[0];
       if (!person) return [];
       const ownMembership = memberRows.find((member) => member.conversation_id === conversation.id);
       const conversationMessages = recentMessages.filter((message) => message.conversation_id === conversation.id);
       const lastMessage = conversationMessages[0] ?? null;
       const unread = conversationMessages.filter((message) =>
-        message.sender_id !== userId && ownMembership?.last_read_at && new Date(message.created_at) > new Date(ownMembership.last_read_at),
+        message.sender_id !== userId && ownMembership && ownMembership.last_read_at && new Date(message.created_at) > new Date(ownMembership.last_read_at),
       ).length;
       return [{
         conversation,
         person,
+        members: [ownProfile, ...otherPeople],
+        title: conversation.type === "group" ? conversation.name ?? otherPeople.map((member) => member.display_name).join(", ") : person.display_name,
         lastMessage,
         streak: streakByConversation.get(conversation.id) ?? null,
         unread,
@@ -584,6 +616,15 @@ export function ChatDashboard() {
       };
       upsertMessage(confirmed);
       updateConversationPreview(confirmed);
+      if (message.media_path) {
+        void supabase.storage.from(message.media_bucket).createSignedUrl(message.media_path, 60 * 15).then(({ data, error: signedError }) => {
+          if (signedError) {
+            setError(signedError.message);
+            return;
+          }
+          if (data?.signedUrl) patchMessage(message.conversation_id, message.id, (current) => ({ mediaUrl: data.signedUrl }));
+        });
+      }
       if (message.sender_id !== currentUserId && activeIdRef.current === message.conversation_id
         && document.visibilityState === "visible"
         && (!window.matchMedia("(max-width: 767px)").matches || mobileChatOpenRef.current)) {
@@ -627,7 +668,7 @@ export function ChatDashboard() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       void supabase.removeChannel(channel);
     };
-  }, [currentUserId, markConversationRead, realtimeRetry, recoverRealtime, supabase, updateConversationPreview, upsertMessage]);
+  }, [currentUserId, markConversationRead, patchMessage, realtimeRetry, recoverRealtime, supabase, updateConversationPreview, upsertMessage]);
 
   useEffect(() => {
     if (!activeId || !currentUserId || currentUserHidesOnline === undefined || !supabase) {
@@ -687,7 +728,7 @@ export function ChatDashboard() {
 
   async function openContact(personId: string) {
     if (!supabase) return;
-    const currentChat = chats.find((chat) => chat.person.id === personId);
+    const currentChat = chats.find((chat) => chat.conversation.type === "direct" && chat.person.id === personId);
     if (currentChat) {
       selectConversation(currentChat.conversation.id);
       mobileChatOpenRef.current = true;
@@ -703,6 +744,30 @@ export function ChatDashboard() {
     selectConversation(data);
     mobileChatOpenRef.current = true;
     setMobileChatOpen(true);
+  }
+
+  async function createGroup() {
+    if (!supabase || !groupName.trim() || selectedGroupContactIds.length < 2) return;
+    setSending(true);
+    setError("");
+    const { data: conversationId, error: createError } = await supabase.rpc("create_group_conversation", {
+      p_name: groupName.trim(),
+      p_member_ids: selectedGroupContactIds,
+    });
+    if (createError) {
+      setError(createError.message);
+      setSending(false);
+      return;
+    }
+    setGroupCreateOpen(false);
+    setGroupName("");
+    setGroupSearch("");
+    setSelectedGroupContactIds([]);
+    await loadDashboard();
+    selectConversation(conversationId);
+    mobileChatOpenRef.current = true;
+    setMobileChatOpen(true);
+    setSending(false);
   }
 
   async function respondToRequest(contact: Contact, accept: boolean) {
@@ -741,6 +806,8 @@ export function ChatDashboard() {
         type: message.type,
         body: message.body,
         media_path: message.media_path,
+        media_bucket: message.media_bucket,
+        vault_file_id: message.vault_file_id,
         duration_seconds: message.duration_seconds,
       }).select("*").single();
       if (insertError) {
@@ -768,7 +835,7 @@ export function ChatDashboard() {
       if (confirmed.media_path) {
         try {
           const { data: signedUrl, error: signedUrlError } = await supabase.storage
-            .from("chat-media")
+            .from(confirmed.media_bucket)
             .createSignedUrl(confirmed.media_path, 60 * 15);
           if (signedUrlError) {
             setError(signedUrlError.message);
@@ -809,6 +876,8 @@ export function ChatDashboard() {
       type: "text",
       body,
       media_path: null,
+      media_bucket: "chat-media",
+      vault_file_id: null,
       duration_seconds: null,
       created_at: new Date().toISOString(),
       edited_at: null,
@@ -832,7 +901,7 @@ export function ChatDashboard() {
     void persistMessage(message);
   }
 
-  async function sendFile(file: File, type: "image" | "document" | "voice") {
+  async function sendFile(file: File, type: "image" | "document" | "voice" | "video") {
     if (!supabase || !profile || !activeChat) return;
     setSending(true);
     setError("");
@@ -852,8 +921,10 @@ export function ChatDashboard() {
       sender_id: profile.id,
       reply_to_id: null,
       type,
-      body: null,
+      body: file.name,
       media_path: path,
+      media_bucket: "chat-media",
+      vault_file_id: null,
       duration_seconds: null,
       created_at: new Date().toISOString(),
       edited_at: null,
@@ -874,13 +945,9 @@ export function ChatDashboard() {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    const type = file.type.startsWith("image/") ? "image" : "document";
-    if (type === "document" && file.size > 25 * 1024 * 1024) {
-      setError("Files must be 25 MB or smaller.");
-      return;
-    }
-    if (type === "image" && file.size > 25 * 1024 * 1024) {
-      setError("Images must be 25 MB or smaller.");
+    const type = file.type.startsWith("image/") ? "image" : file.type.startsWith("video/") ? "video" : "document";
+    if (file.size > 25 * 1024 * 1024) {
+      setError("Chat attachments must be 25 MB or smaller. Use your vault to share larger files.");
       return;
     }
     await sendFile(file, type);
@@ -967,6 +1034,8 @@ export function ChatDashboard() {
       type: "voice",
       body: null,
       media_path: mediaPath,
+      media_bucket: "chat-media",
+      vault_file_id: null,
       duration_seconds: Math.max(1, recordSeconds),
       created_at: new Date().toISOString(),
       edited_at: null,
@@ -987,6 +1056,39 @@ export function ChatDashboard() {
     upsertMessage(optimistic);
     updateConversationPreview(optimistic);
     void persistMessage(optimistic);
+  }
+
+  async function shareVaultFile(file: VaultFile) {
+    if (!profile || !activeChat) return;
+    const type = file.content_type.startsWith("image/")
+      ? "image"
+      : file.content_type.startsWith("video/") ? "video" : "document";
+    const tempId = crypto.randomUUID();
+    const shared: MessageView = {
+      id: tempId,
+      tempId,
+      conversation_id: activeChat.conversation.id,
+      sender_id: profile.id,
+      reply_to_id: null,
+      type,
+      body: file.name,
+      media_path: file.storage_path,
+      media_bucket: "vault",
+      vault_file_id: file.id,
+      duration_seconds: null,
+      created_at: new Date().toISOString(),
+      edited_at: null,
+      deleted_at: null,
+      expires_at: null,
+      mediaUrl: null,
+      reactions: [],
+      read: false,
+      status: "sending",
+    };
+    setVaultShareOpen(false);
+    upsertMessage(shared);
+    updateConversationPreview(shared);
+    await persistMessage(shared);
   }
 
   function updateTyping(value: string) {
@@ -1128,6 +1230,8 @@ export function ChatDashboard() {
           <div className="sidebar-top">
             <a className="small-brand" href="/chat"><span className="brand-mark"><MessageCircle size={19} /></span><span>Ziza<span className="brand-dot">.</span></span></a>
             <div className="head-actions">
+              <button className="icon-button" title="Create group chat" onClick={() => setGroupCreateOpen(true)} disabled={groupContacts.length < 2}><UsersRound size={17} /></button>
+              <button className="icon-button" title="Vault" onClick={() => router.push("/vault")}><HardDrive size={17} /></button>
               <button className="icon-button" title="Stories" onClick={() => router.push("/stories")}><Sparkles size={17} /></button>
               <button className="icon-button" title="Settings" onClick={() => router.push("/settings")}><Settings2 size={17} /></button>
               <button className="icon-button" title="Sign out" onClick={() => void handleSignOut()}><LogOut size={16} /></button>
@@ -1178,11 +1282,11 @@ export function ChatDashboard() {
                 const streak = streakState(chat.streak);
                 return (
                   <button className={`chat-row ${activeId === chat.conversation.id ? "active" : ""}`} key={chat.conversation.id} onClick={() => { selectConversation(chat.conversation.id); mobileChatOpenRef.current = true; setMobileChatOpen(true); }}>
-                    <Avatar name={chat.person.display_name} url={chat.person.avatar_url} />
+                    <Avatar name={chat.title} url={chat.person.avatar_url} />
                     <span className="chat-row-main">
-                      <span className="chat-row-line"><strong>{chat.person.display_name}</strong><time>{chat.lastMessage ? timeLabel(chat.lastMessage.created_at) : timeLabel(chat.conversation.created_at)}</time></span>
+                      <span className="chat-row-line"><strong>{chat.title}</strong><time>{chat.lastMessage ? timeLabel(chat.lastMessage.created_at) : timeLabel(chat.conversation.created_at)}</time></span>
                       <span className="chat-preview">
-                        <span>{chat.lastMessage?.deleted_at ? "Message deleted" : chat.lastMessage?.body ?? (chat.lastMessage?.type === "voice" ? "🎙 Voice note" : chat.lastMessage?.type === "image" ? "📷 Photo" : chat.lastMessage?.type === "document" ? "📎 Attachment" : "Say hello")}</span>
+                        <span>{chat.lastMessage?.deleted_at ? "Message deleted" : chat.lastMessage?.body ?? (chat.lastMessage?.type === "voice" ? "🎙 Voice note" : chat.lastMessage?.type === "image" ? "📷 Photo" : chat.lastMessage?.type === "video" ? "🎬 Video" : chat.lastMessage?.type === "call" ? "☎ Call" : chat.lastMessage?.type === "document" ? "📎 Attachment" : "Say hello")}</span>
                         <span className="preview-icons">
                           {streak.count > 0 && <span className={`streak-badge ${streak.warning ? "warning" : ""}`} title={streak.warning ? "Streak expires soon" : "Active streak"}><Flame size={12} />{streak.count}{streak.warning && <Clock3 size={10} />}</span>}
                           {chat.unread > 0 && <span className="unread-badge">{chat.unread > 99 ? "99+" : chat.unread}</span>}
@@ -1235,26 +1339,34 @@ export function ChatDashboard() {
             <header className="chat-topbar">
               <button className="icon-button back-to-list" aria-label="Back to chats" onClick={() => { mobileChatOpenRef.current = false; setMobileChatOpen(false); }}><ArrowLeft size={18} /></button>
               <div className="chat-person">
-                <Avatar name={activeChat.person.display_name} url={activeChat.person.avatar_url} />
-                <div className="chat-person-copy"><strong>{activeChat.person.display_name}</strong><span>{typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} <span className="number-separator">·</span> {formatZizaNumber(activeChat.person.ziza_number)}</span></div>
+                <Avatar name={activeChat.title} url={activeChat.person.avatar_url} />
+                <div className="chat-person-copy"><strong>{activeChat.title}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> {formatZizaNumber(activeChat.person.ziza_number)}</>}</span></div>
               </div>
               <div className="chat-top-actions">
                 {streakState(activeChat.streak).count > 0 && <div className="chat-streak-pill"><Flame size={15} /><b>{streakState(activeChat.streak).count}</b><span>{streakState(activeChat.streak).warning ? "Expires soon" : "day streak"}</span></div>}
+                {supabase && profile && <CallControls
+                  supabase={supabase}
+                  conversationId={activeChat.conversation.id}
+                  currentUserId={profile.id}
+                  displayName={profile.display_name}
+                  onError={setError}
+                />}
                 <button className="icon-button" title="Disappearing messages" onClick={() => router.push("/settings")}><Clock3 size={17} /></button>
-                <button className="icon-button" title="Block contact" onClick={() => void blockActivePerson()}><ShieldBan size={17} /></button>
+                {activeChat.conversation.type === "direct" && <button className="icon-button" title="Block contact" onClick={() => void blockActivePerson()}><ShieldBan size={17} /></button>}
                 <button className="icon-button" title="More options" onClick={() => router.push("/settings")}><MoreHorizontal size={18} /></button>
               </div>
             </header>
 
             <div className="chat-feed" ref={feedRef}>
-              {messages.length === 0 ? <div className="feed-empty"><div className="empty-logo"><MessageCircle size={28} /></div><strong>Start your conversation</strong><span>Send a message to {activeChat.person.display_name}.</span></div> : messages.map((message, index) => {
+              {messages.length === 0 ? <div className="feed-empty"><div className="empty-logo"><MessageCircle size={28} /></div><strong>Start your conversation</strong><span>Send a message to {activeChat.title}.</span></div> : messages.map((message, index) => {
                 const isOwn = message.sender_id === profile?.id;
+                const senderProfile = activeChat.members.find((member) => member.id === message.sender_id) ?? activeChat.person;
                 const replyMessage = messages.find((candidate) => candidate.id === message.reply_to_id);
                 const previous = messages[index - 1];
                 const showDate = !previous || new Date(previous.created_at).toDateString() !== new Date(message.created_at).toDateString();
                 return (
                   <div key={message.tempId ?? message.id} className={`message-line ${isOwn ? "own" : "other"}`}>
-                    {!isOwn && <Avatar name={activeChat.person.display_name} url={activeChat.person.avatar_url} />}
+                    {!isOwn && <Avatar name={senderProfile.display_name} url={senderProfile.avatar_url} />}
                     <div className="message-content">
                       {showDate && <div className="feed-date">{new Date(message.created_at).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}</div>}
                       {editingId === message.id ? (
@@ -1266,8 +1378,14 @@ export function ChatDashboard() {
                       ) : (
                         <>
                           <div className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}>
-                            {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
-                            {message.deleted_at ? <p className="message-body">This message was deleted</p> : message.type === "image" && message.mediaUrl ? <a href={message.mediaUrl} target="_blank" rel="noreferrer"><img className="message-image" src={message.mediaUrl} alt="Shared image" /></a> : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} /> : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download><FileText size={17} /> Download attachment <ArrowDown size={13} /></a> : <p className="message-body">{message.body}</p>}
+                            {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
+                            {message.deleted_at ? <p className="message-body">This message was deleted</p>
+                              : message.type === "call" ? <p className="message-body">{message.body ?? "Call"}</p>
+                                : message.type === "image" && message.mediaUrl ? <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}><img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} /></a>
+                                  : message.type === "video" && message.mediaUrl ? <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
+                                    : message.type === "voice" && message.mediaUrl ? <VoiceNotePlayer src={message.mediaUrl} duration={message.duration_seconds ?? 0} onError={setError} />
+                                      : message.type === "document" && message.mediaUrl ? <a className="message-file" href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "attachment"}><FileText size={17} /> {message.body ?? "Download attachment"} <ArrowDown size={13} /></a>
+                                        : <p className="message-body">{message.body}</p>}
                             <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className="message-ticks">{message.read ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
                           </div>
                           {isOwn && message.status === "failed" && <button className="message-retry" type="button" onClick={() => retryMessage(message)}>Failed to send · Retry</button>}
@@ -1286,9 +1404,9 @@ export function ChatDashboard() {
               })}
             </div>
 
-            {typing && <div className="typing-note">{activeChat.person.display_name} is typing…</div>}
+            {typing && <div className="typing-note">{activeChat.title} is typing…</div>}
             <div className="composer-wrap">
-              {reply && <div className="reply-banner"><span>Replying to {reply.sender_id === profile?.id ? "yourself" : activeChat.person.display_name}: {reply.deleted_at ? "Message deleted" : reply.body ?? "Attachment"}</span><button aria-label="Cancel reply" onClick={() => setReply(null)}><X size={14} /></button></div>}
+              {reply && <div className="reply-banner"><span>Replying to {reply.sender_id === profile?.id ? "yourself" : activeChat.members.find((member) => member.id === reply.sender_id)?.display_name ?? activeChat.person.display_name}: {reply.deleted_at ? "Message deleted" : reply.body ?? "Attachment"}</span><button aria-label="Cancel reply" onClick={() => setReply(null)}><X size={14} /></button></div>}
               <form className="composer" onSubmit={(event) => void sendMessage(event)}>
                 {recording ? (
                   <div className="voice-capture-controls">
@@ -1306,8 +1424,9 @@ export function ChatDashboard() {
                   <>
                     <div className="composer-tools">
                       <button className="composer-tool" type="button" title="Add emoji" onClick={() => setEmojiOpen((value) => !value)}><Smile size={17} /></button>
+                      <button className="composer-tool" type="button" title="Share from Vault" onClick={() => setVaultShareOpen(true)}><HardDrive size={17} /></button>
                       <button className="composer-tool" type="button" title="Attach image or file" onClick={() => fileInputRef.current?.click()}><Paperclip size={17} /></button>
-                      <input ref={fileInputRef} hidden type="file" accept="image/*,.pdf,.txt,.docx" onChange={(event) => void handleFileChange(event)} />
+                      <input ref={fileInputRef} hidden type="file" accept="image/*,video/*,.pdf,.txt,.docx" onChange={(event) => void handleFileChange(event)} />
                     </div>
                     <textarea value={draft} onChange={(event) => updateTyping(event.target.value)} onKeyDown={handleComposerKeyDown} enterKeyHint="send" placeholder="Write a message..." rows={1} aria-label="Message" />
                     {draft.trim() ? <button className="send-button" type="submit" title="Send message" disabled={sending}><Send size={16} /></button> : <button className="composer-tool record-button" type="button" title="Record voice note" onClick={() => void startRecording()}><Mic size={17} /></button>}
@@ -1321,6 +1440,22 @@ export function ChatDashboard() {
         )}
       </section>
 
+      {groupCreateOpen && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="modal-card group-create-dialog" role="dialog" aria-modal="true" aria-labelledby="create-group-title">
+            <div className="modal-head"><div><h2 id="create-group-title">Create group chat</h2><p>Choose a name and at least two accepted contacts. Unicode and special characters are supported.</p></div><button className="icon-button" type="button" aria-label="Close" onClick={() => setGroupCreateOpen(false)}><X size={15} /></button></div>
+            <form onSubmit={(event) => { event.preventDefault(); void createGroup(); }}>
+              <input className="vault-search" value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="Group name" maxLength={100} required />
+              <input className="vault-search" value={groupSearch} onChange={(event) => setGroupSearch(event.target.value)} placeholder="Find a contact by display name or username" />
+              <div className="group-contact-list">{groupContacts.filter((person) => `${person.display_name} ${person.username}`.toLocaleLowerCase().includes(groupSearch.trim().toLocaleLowerCase())).map((person) => (
+                <label className="group-contact-row" key={person.id}><input type="checkbox" checked={selectedGroupContactIds.includes(person.id)} onChange={(event) => setSelectedGroupContactIds((ids) => event.target.checked ? [...ids, person.id] : ids.filter((id) => id !== person.id))} /><Avatar name={person.display_name} url={person.avatar_url} /><span><b>{person.display_name}</b><small>@{person.username}</small></span></label>
+              ))}</div>
+              <div className="group-create-actions"><span>{selectedGroupContactIds.length} selected</span><button className="primary-button" type="submit" disabled={sending || selectedGroupContactIds.length < 2 || !groupName.trim()}>Create group</button></div>
+            </form>
+          </section>
+        </div>
+      )}
+      {vaultShareOpen && <VaultShareDialog onClose={() => setVaultShareOpen(false)} onShare={(file) => void shareVaultFile(file)} />}
       {searchOpen && profile && <ContactSearchDialog onClose={() => setSearchOpen(false)} onContact={async (person) => { setSearchOpen(false); await openContact(person.id); }} onRequestSent={async () => { await loadDashboard(); }} />}
       {viewingStory && viewingStoryIndex !== null && <StoryViewer story={viewingStory} index={viewingStoryIndex} total={stories.length} onClose={() => setViewingStoryIndex(null)} onNavigate={moveStory} />}
     </main>

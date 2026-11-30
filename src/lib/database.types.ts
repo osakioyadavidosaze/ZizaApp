@@ -15,7 +15,7 @@ export interface Profile {
   avatar_url: string | null;
   hide_online_status: boolean;
   read_receipts_enabled: boolean;
-  disappearing_messages: "off" | "24h" | "7d";
+  disappearing_messages: "off" | "1m" | "1h" | "24h" | "7d";
   created_at: string;
   updated_at: string;
 }
@@ -29,9 +29,31 @@ export interface Contact {
   accepted_at: string | null;
 }
 
+export interface Folder {
+  id: string;
+  owner_id: string;
+  parent_id: string | null;
+  name: string;
+  created_at: string;
+}
+
+export interface VaultFile {
+  id: string;
+  owner_id: string;
+  folder_id: string | null;
+  name: string;
+  file_name: string;
+  storage_path: string;
+  content_type: string;
+  file_size: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Conversation {
   id: string;
   type: "direct" | "group";
+  name: string | null;
   created_by: string;
   created_at: string;
 }
@@ -48,9 +70,11 @@ export interface Message {
   conversation_id: string;
   sender_id: string;
   reply_to_id: string | null;
-  type: "text" | "image" | "document" | "voice";
+  type: "text" | "image" | "document" | "voice" | "video" | "call";
   body: string | null;
   media_path: string | null;
+  media_bucket: "chat-media" | "vault";
+  vault_file_id: string | null;
   duration_seconds: number | null;
   created_at: string;
   edited_at: string | null;
@@ -82,11 +106,13 @@ export interface Story {
 export interface Database {
   public: {
     Tables: {
+      folders: Table<Folder, Pick<Folder, "owner_id" | "name"> & Partial<Pick<Folder, "parent_id">>>;
+      files: Table<VaultFile, Pick<VaultFile, "owner_id" | "name" | "storage_path" | "content_type" | "file_size"> & Partial<Pick<VaultFile, "folder_id">>>;
       profiles: Table<Profile>;
       contacts: Table<Contact, Pick<Contact, "user_id" | "contact_id">>;
       conversations: Table<Conversation>;
       conversation_members: Table<ConversationMember>;
-      messages: Table<Message, Pick<Message, "conversation_id" | "sender_id"> & Partial<Pick<Message, "reply_to_id" | "type" | "body" | "media_path" | "duration_seconds">>>;
+      messages: Table<Message, Pick<Message, "conversation_id" | "sender_id"> & Partial<Pick<Message, "reply_to_id" | "type" | "body" | "media_path" | "media_bucket" | "vault_file_id" | "duration_seconds">>>;
       message_reactions: Table<{ message_id: string; user_id: string; emoji: string; created_at: string }, Pick<{ message_id: string; user_id: string; emoji: string }, "message_id" | "user_id" | "emoji">>;
       message_receipts: Table<{ message_id: string; user_id: string; delivered_at: string | null; read_at: string | null }>;
       streaks: Table<Streak>;
@@ -102,6 +128,7 @@ export interface Database {
       send_contact_request: { Args: { p_ziza_number: string }; Returns: string };
       respond_to_contact_request: { Args: { p_request_id: string; p_accept: boolean }; Returns: undefined };
       create_direct_conversation: { Args: { p_contact_id: string }; Returns: string };
+      create_group_conversation: { Args: { p_name: string; p_member_ids: string[] }; Returns: string };
       mark_message_read: { Args: { p_message_id: string }; Returns: boolean };
       mark_conversation_read: { Args: { p_conversation_id: string }; Returns: undefined };
       is_conversation_member: { Args: { p_conversation_id: string; p_user_id?: string }; Returns: boolean };
