@@ -713,8 +713,21 @@ export function ChatDashboard() {
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
+    const backgroundFetchRef = useRef<number | null>(null);
+    if (backgroundFetchRef.current === null) {
+      backgroundFetchRef.current = window.setInterval(() => {
+        if (document.visibilityState !== "visible") return;
+        if (!activeIdRef.current) return;
+        void refreshMessages(activeIdRef.current);
+      }, 3000);
+    }
+
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      if (backgroundFetchRef.current) {
+        window.clearInterval(backgroundFetchRef.current);
+        backgroundFetchRef.current = null;
+      }
       if (typingTimer.current) clearTimeout(typingTimer.current);
       void supabase.removeChannel(channel);
       if (channelRef.current === channel) channelRef.current = null;
