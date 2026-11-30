@@ -225,6 +225,7 @@ export function ChatDashboard() {
   const channelRef = useRef<RealtimeChannel | null>(null);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const backgroundFetchRef = useRef<number | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunks = useRef<Blob[]>([]);
   const voiceFilesRef = useRef(new Map<string, File>());
@@ -741,8 +742,8 @@ export function ChatDashboard() {
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
-    const backgroundFetchRef = useRef<number | null>(null);
-    if (backgroundFetchRef.current === null) {
+    const backgroundFetchInterval = backgroundFetchRef.current;
+    if (backgroundFetchInterval === null) {
       backgroundFetchRef.current = window.setInterval(() => {
         if (document.visibilityState !== "visible") return;
         if (!activeIdRef.current) return;
