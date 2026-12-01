@@ -13,6 +13,8 @@ import { Capacitor } from "@capacitor/core";
 import { PushNotifications } from "@capacitor/push-notifications";
 import {
   NOTIFICATIONS_ENABLED_KEY,
+  LIVE_MESSAGE_NOTIFICATION_ERROR,
+  NOTIFICATION_REALTIME_RECOVERED_EVENT,
   PUSH_TOKEN_KEY,
   requestNotificationPermissions,
   showZizaNotification,
@@ -61,12 +63,20 @@ export default function SettingsPage() {
       const message = (event as CustomEvent<string>).detail;
       if (typeof message === "string") setNotificationError(message);
     };
+    const handleNotificationRealtimeRecovered = (event: Event) => {
+      const message = (event as CustomEvent<string>).detail;
+      if (message === LIVE_MESSAGE_NOTIFICATION_ERROR) {
+        setNotificationError((current) => current === message ? "" : current);
+      }
+    };
     syncNotifications();
     window.addEventListener("ziza-notifications-changed", syncNotifications);
     window.addEventListener("ziza-notification-error", handleNotificationError);
+    window.addEventListener(NOTIFICATION_REALTIME_RECOVERED_EVENT, handleNotificationRealtimeRecovered);
     return () => {
       window.removeEventListener("ziza-notifications-changed", syncNotifications);
       window.removeEventListener("ziza-notification-error", handleNotificationError);
+      window.removeEventListener(NOTIFICATION_REALTIME_RECOVERED_EVENT, handleNotificationRealtimeRecovered);
     };
   }, []);
 

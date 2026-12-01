@@ -7,6 +7,8 @@ import { PushNotifications } from "@capacitor/push-notifications";
 import type { Message } from "@/lib/database.types";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import {
+  LIVE_MESSAGE_NOTIFICATION_ERROR,
+  NOTIFICATION_REALTIME_RECOVERED_EVENT,
   notificationsAreEnabled,
   PUSH_TOKEN_KEY,
   reportNotificationError,
@@ -86,7 +88,34 @@ export function NotificationRuntime() {
     let active = true;
     const conversations = new Set<string>();
     let messageChannel: ReturnType<typeof supabase.channel> | null = null;
+    let messageRetryTimer: number | null = null;
+    let messageRetryCount = 0;
+    let messageErrorReported = false;
     const callChannels = new Map<string, ReturnType<typeof supabase.channel>>();
+
+    let subscribeToMessageChannel: () => void = () => {};
+    const scheduleMessageRetry = () => {
+      if (!active || messageRetryTimer !== null) return;
+      messageRetryCount += 1;
+      if (messageRetryCount > 3 && !messageErrorReported) {
+        messageErrorReported = true;
+        reportNotificationError(new Error(LIVE_MESSAGE_NOTIFICATION_ERROR));
+      }
+
+      const delay = Math.min(1000 * (2 ** (messageRetryCount - 1)), 15000);
+      messageRetryTimer = window.setTimeout(() => {
+        messageRetryTimer = null;
+        const previousChannel = messageChannel;
+        messageChannel = null;
+        void (async () => {
+          if (previousChannel) await supabase.removeChannel(previousChannel);
+          if (active) subscribeToMessageChannel();
+        })().catch((error: unknown) => {
+          console.error("Could not reconnect the notification message channel.", error);
+          scheduleMessageRetry();
+        });
+      }, delay);
+    };
 
     const addCallChannel = (conversationId: string) => {
       if (callChannels.has(conversationId)) return;
@@ -113,17 +142,11 @@ export function NotificationRuntime() {
       callChannels.set(conversationId, callChannel);
     };
 
-    void (async () => {
+    subscribeToMessageChannel = () => {
+      if (!active) return;
       try {
-        const { data, error } = await supabase.from("conversation_members").select("conversation_id").eq("user_id", userId);
-        if (error) throw error;
-        if (!active) return;
-        for (const membership of data ?? []) {
-          conversations.add(membership.conversation_id);
-          addCallChannel(membership.conversation_id);
-        }
-        messageChannel = supabase
-          .channel(`ziza:notifications:${userId}:${crypto.randomUUID()}`)
+        const channel = supabase
+          .channel(`ziza:notifications:${userId}:${crypto.randomUUID()}`, { config: { private: false } })
           .on("postgres_changes", { event: "INSERT", schema: "public", table: "conversation_members", filter: `user_id=eq.${userId}` }, (payload) => {
             const row = payload.new as { conversation_id?: unknown };
             if (active && typeof row.conversation_id === "string") {
@@ -148,12 +171,42 @@ export function NotificationRuntime() {
               body,
               route: "/chat/",
             }).catch(reportNotificationError);
-          })
-          .subscribe((status) => {
-            if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-              reportNotificationError(new Error("Live notification updates are unavailable. Check your Supabase Realtime configuration."));
-            }
           });
+        messageChannel = channel;
+        channel.subscribe((status) => {
+          if (!active || messageChannel !== channel) return;
+          if (status === "SUBSCRIBED") {
+            if (messageRetryTimer !== null) {
+              window.clearTimeout(messageRetryTimer);
+              messageRetryTimer = null;
+            }
+            messageRetryCount = 0;
+            if (messageErrorReported) {
+              messageErrorReported = false;
+              window.dispatchEvent(new CustomEvent(NOTIFICATION_REALTIME_RECOVERED_EVENT, {
+                detail: LIVE_MESSAGE_NOTIFICATION_ERROR,
+              }));
+            }
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+            scheduleMessageRetry();
+          }
+        });
+      } catch (error) {
+        console.error("Could not subscribe to the notification message channel.", error);
+        scheduleMessageRetry();
+      }
+    };
+
+    void (async () => {
+      try {
+        const { data, error } = await supabase.from("conversation_members").select("conversation_id").eq("user_id", userId);
+        if (error) throw error;
+        if (!active) return;
+        for (const membership of data ?? []) {
+          conversations.add(membership.conversation_id);
+          addCallChannel(membership.conversation_id);
+        }
+        subscribeToMessageChannel();
       } catch (error) {
         reportNotificationError(error);
       }
@@ -161,6 +214,7 @@ export function NotificationRuntime() {
 
     return () => {
       active = false;
+      if (messageRetryTimer !== null) window.clearTimeout(messageRetryTimer);
       if (messageChannel) void supabase.removeChannel(messageChannel);
       for (const channel of callChannels.values()) void supabase.removeChannel(channel);
     };

@@ -7,6 +7,8 @@ import { PushNotifications } from "@capacitor/push-notifications";
 export const NOTIFICATIONS_ENABLED_KEY = "ziza-notifications-enabled";
 export const PUSH_TOKEN_KEY = "ziza-push-token";
 export const NOTIFICATION_CHANNEL_ID = "ziza_messages";
+export const LIVE_MESSAGE_NOTIFICATION_ERROR = "Live notification updates are unavailable. Check your Supabase Realtime configuration.";
+export const NOTIFICATION_REALTIME_RECOVERED_EVENT = "ziza-notification-realtime-recovered";
 
 type ZizaNotification = {
   id: string;
