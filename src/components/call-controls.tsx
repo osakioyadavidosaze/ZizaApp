@@ -20,7 +20,25 @@ type Signal = {
   candidate?: RTCIceCandidateInit;
 };
 
-function getIceServers(): RTCIceServer[] {
+function isIceServer(value: unknown): value is RTCIceServer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const server = value as Record<string, unknown>;
+  const urls = server.urls;
+  return (typeof urls === "string" || (Array.isArray(urls) && urls.every((url) => typeof url === "string")))
+    && (server.username === undefined || typeof server.username === "string")
+    && (server.credential === undefined || typeof server.credential === "string");
+}
+
+function isIceServerResponse(value: unknown): value is { iceServers: RTCIceServer[] } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const iceServers = (value as Record<string, unknown>).iceServers;
+  return Array.isArray(iceServers) && iceServers.length > 0 && iceServers.every(isIceServer);
+}
+
+async function getIceServers(
+  supabase: SupabaseClient<Database>,
+  onError: (message: string) => void,
+): Promise<RTCIceServer[]> {
   const iceServers: RTCIceServer[] = [
     { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
   ];
@@ -38,6 +56,30 @@ function getIceServers(): RTCIceServer[] {
     });
   }
   iceServers.push({ urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443"] });
+
+  let data: unknown;
+  let error: Error | null;
+  try {
+    const result = await supabase.functions.invoke("get-turn-credentials");
+    data = result.data;
+    error = result.error;
+  } catch (caught) {
+    console.warn("Could not retrieve Cloudflare TURN credentials.", caught);
+    onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
+    return iceServers;
+  }
+  if (error) {
+    console.warn("Could not retrieve Cloudflare TURN credentials.", error);
+    onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
+    return iceServers;
+  }
+  if (!isIceServerResponse(data)) {
+    console.warn("The TURN credentials function returned an invalid ICE server list.");
+    onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
+    return iceServers;
+  }
+
+  iceServers.push(...data.iceServers);
   return iceServers;
 }
 
@@ -151,6 +193,8 @@ export function CallControls({
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const remoteAudioStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef(new Map<string, RTCPeerConnection>());
+  const peerCreationsRef = useRef(new Map<string, Promise<RTCPeerConnection>>());
+  const peerCreationVersionRef = useRef(0);
   const candidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
   const readyPeersRef = useRef(new Set<string>());
   const pendingAcceptsRef = useRef(new Map<string, Signal>());
@@ -219,6 +263,8 @@ export function CallControls({
   }, [updateConnectionStatus]);
 
   const closeAllPeers = useCallback(() => {
+    peerCreationVersionRef.current += 1;
+    peerCreationsRef.current.clear();
     const peers = peersRef.current;
     peers.forEach((peer) => {
       peer.ontrack = null;
@@ -235,54 +281,74 @@ export function CallControls({
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
   }, []);
 
-  const createPeer = useCallback((peerId: string) => {
+  const createPeer = useCallback((peerId: string): Promise<RTCPeerConnection> => {
     const existing = peersRef.current.get(peerId);
-    if (existing) return existing;
-    const peer = new RTCPeerConnection({ iceServers: getIceServers() });
-    peersRef.current.set(peerId, peer);
-    remoteIdsRef.current.add(peerId);
-    const localStream = localStreamRef.current;
-    localStream?.getTracks().forEach((track) => peer.addTrack(track, localStream));
-    peer.onicecandidate = (event) => {
-      if (event.candidate && callIdRef.current) {
-        sendSignal({
-          kind: "ice",
-          call_id: callIdRef.current,
-          to_user_id: peerId,
-          candidate: event.candidate.toJSON(),
-        });
+    if (existing) return Promise.resolve(existing);
+    const pending = peerCreationsRef.current.get(peerId);
+    if (pending) return pending;
+
+    const creationVersion = peerCreationVersionRef.current;
+    const creation = (async () => {
+      const iceServers = await getIceServers(supabase, onError);
+      if (creationVersion !== peerCreationVersionRef.current || !callIdRef.current) {
+        throw new Error("Call ended before the peer connection was ready.");
       }
-    };
-    peer.ontrack = (event) => {
-      if (event.track.kind === "audio") {
-        const audioStream = remoteAudioStreamRef.current ?? new MediaStream();
-        if (!audioStream.getTracks().some((track) => track.id === event.track.id)) {
-          audioStream.addTrack(event.track);
+      const peer = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 10 });
+      peersRef.current.set(peerId, peer);
+      remoteIdsRef.current.add(peerId);
+      const localStream = localStreamRef.current;
+      localStream?.getTracks().forEach((track) => peer.addTrack(track, localStream));
+      peer.onicecandidate = (event) => {
+        if (event.candidate && callIdRef.current) {
+          sendSignal({
+            kind: "ice",
+            call_id: callIdRef.current,
+            to_user_id: peerId,
+            candidate: event.candidate.toJSON(),
+          });
         }
-        remoteAudioStreamRef.current = audioStream;
-        if (remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = audioStream;
-          void remoteAudioRef.current.play().catch(() => {});
+      };
+      peer.ontrack = (event) => {
+        if (event.track.kind === "audio") {
+          const audioStream = remoteAudioStreamRef.current ?? new MediaStream();
+          if (!audioStream.getTracks().some((track) => track.id === event.track.id)) {
+            audioStream.addTrack(event.track);
+          }
+          remoteAudioStreamRef.current = audioStream;
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.srcObject = audioStream;
+            void remoteAudioRef.current.play().catch(() => {});
+          }
         }
-      }
-      const existingStream = remoteStreamsRef.current.get(peerId);
-      const stream = event.streams[0] ?? existingStream ?? new MediaStream();
-      if (!event.streams[0] && !stream.getTracks().some((track) => track.id === event.track.id)) {
-        stream.addTrack(event.track);
-      }
-      remoteStreamsRef.current.set(peerId, stream);
-      setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
-      resumeRemotePlayback();
-    };
-    peer.oniceconnectionstatechange = updateConnectionStatus;
-    peer.onconnectionstatechange = () => {
-      if (peer.connectionState === "connected") changeStatus("connected");
+        const existingStream = remoteStreamsRef.current.get(peerId);
+        const stream = event.streams[0] ?? existingStream ?? new MediaStream();
+        if (!event.streams[0] && !stream.getTracks().some((track) => track.id === event.track.id)) {
+          stream.addTrack(event.track);
+        }
+        remoteStreamsRef.current.set(peerId, stream);
+        setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
+        resumeRemotePlayback();
+      };
+      peer.oniceconnectionstatechange = updateConnectionStatus;
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === "connected") changeStatus("connected");
+        updateConnectionStatus();
+        if (peer.connectionState === "closed") closePeer(peerId);
+      };
       updateConnectionStatus();
-      if (peer.connectionState === "closed") closePeer(peerId);
-    };
-    updateConnectionStatus();
-    return peer;
-  }, [changeStatus, closePeer, resumeRemotePlayback, sendSignal, updateConnectionStatus]);
+      return peer;
+    })();
+    peerCreationsRef.current.set(peerId, creation);
+    void creation.then(
+      () => {
+        if (peerCreationsRef.current.get(peerId) === creation) peerCreationsRef.current.delete(peerId);
+      },
+      () => {
+        if (peerCreationsRef.current.get(peerId) === creation) peerCreationsRef.current.delete(peerId);
+      },
+    );
+    return creation;
+  }, [changeStatus, closePeer, onError, resumeRemotePlayback, sendSignal, supabase, updateConnectionStatus]);
 
   const [cameraBlocked, setCameraBlocked] = useState(false);
   const [audioOnlyFallback, setAudioOnlyFallback] = useState(false);
@@ -412,7 +478,7 @@ export function CallControls({
   }, [channelReady, changeStatus, conversationId, finishCall, sendSignal]);
 
   const sendPeerOffer = useCallback(async (signal: Signal) => {
-    const peer = createPeer(signal.from_user_id);
+    const peer = await createPeer(signal.from_user_id);
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     const sent = await sendSignal({
@@ -456,7 +522,9 @@ export function CallControls({
         try {
           await sendPeerOffer(pendingAccept);
         } catch (caught) {
-          onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
+          if (signal.call_id === callIdRef.current) {
+            onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
+          }
         }
       }
       return;
@@ -469,7 +537,9 @@ export function CallControls({
       try {
         await sendPeerOffer(signal);
       } catch (caught) {
-        onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
+        if (signal.call_id === callIdRef.current) {
+          onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
+        }
       }
       return;
     }
@@ -483,7 +553,7 @@ export function CallControls({
     }
     if (signal.kind === "offer" && signal.description) {
       try {
-        const peer = createPeer(signal.from_user_id);
+        const peer = await createPeer(signal.from_user_id);
         await peer.setRemoteDescription(signal.description);
         await flushCandidates(signal.from_user_id, peer);
         const answer = await peer.createAnswer();
@@ -495,6 +565,7 @@ export function CallControls({
           description: peer.localDescription ?? answer,
         });
       } catch (caught) {
+        if (signal.call_id !== callIdRef.current) return;
         onError(caught instanceof Error ? caught.message : "Could not answer the call.");
         await finishCall(true, false);
       }
