@@ -61,6 +61,8 @@ The Next.js app uses static export (`output: "export"`). `npm run build` generat
 - **`/settings`** — Online visibility, read receipts, default disappearing timer, device-local theme, and blocked accounts.
 - **`/vault`** — Private folders and file uploads, safe storage keys, original-name downloads, rename/delete, and special-character-safe filtering.
 
+The landing page and settings include Android APK and Windows desktop download links for web users. These links are hidden inside Capacitor and Electron apps.
+
 Voice notes and stories use private Storage buckets and short-lived signed URLs. Story images are resized and compressed before upload; active stories appear in the chat sidebar and open in a timed viewer. The UI hides expired messages, stories, and streaks, but scheduled physical cleanup still needs to be configured.
 
 The chat supports group creation from accepted contacts, existing message replies/reactions/edits/read receipts, voice notes, and direct sharing of vault files without copying the object. Audio/video calls use peer-to-peer WebRTC with Supabase Realtime signaling, screen sharing on video calls, camera/microphone controls, and call-history messages. Group calls use a full mesh, so each participant sends media directly to every other participant.
@@ -81,12 +83,13 @@ The App Router manifest at `/manifest.webmanifest` and the icons in `public/icon
 
 The Capacitor Android project packages the static `out/` site locally. Supabase-backed features still require network access, but the web bundle is not fetched from a hosted URL at runtime. Android declares Internet, microphone, audio-routing, and optional camera permissions. iOS packaging is not included in this repository; enable camera/microphone usage descriptions in the generated iOS app before testing calls.
 
-Electron loads the same static export through a locked-down `ziza://app` protocol, requests camera/microphone permission only for this app origin, asks the user to select a screen/window for capture, and defaults downloads to the original filename. Build the export before launching the desktop shell:
+Electron loads the same static export through a locked-down `ziza://app` protocol, requests camera/microphone permission only for this app origin, asks the user to select a screen/window for capture, and defaults downloads to the original filename. Build the Windows installer with:
 
 ```powershell
-npm run build
-npm run electron
+npm run electron:build
 ```
+
+The NSIS installer is generated in `dist/` as a standalone `ZizaApp Setup` `.exe`. To run the desktop app without packaging, use `npm run build` followed by `npm run electron`.
 
 To sync the native project and open it in Android Studio (with the Android SDK installed):
 

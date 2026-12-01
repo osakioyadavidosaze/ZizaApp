@@ -7,6 +7,7 @@ import { SubpageNav } from "@/components/subpage-nav";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { Profile } from "@/lib/database.types";
 import { Avatar } from "@/components/ui/avatar";
+import { AppDownloads } from "@/components/app-downloads";
 
 type BlockedProfile = { id: string; display_name: string; username: string; avatar_url: string | null };
 
@@ -118,6 +119,8 @@ export default function SettingsPage() {
               <h2>Appearance</h2><p>Theme is stored on this device only.</p>
               <div className="setting-row"><div><strong>Color theme</strong><span>Dark-first, with a bright light mode.</span></div><div className="theme-options"><button className={theme === "dark" ? "active" : ""} onClick={() => changeTheme("dark")}><Moon size={13} /> Dark</button><button className={theme === "light" ? "active" : ""} onClick={() => changeTheme("light")}><Sun size={13} /> Light</button></div></div>
             </section>
+
+            <AppDownloads />
 
             <section className="settings-card">
               <h2>Blocked accounts</h2><p>Blocked people can’t send you requests or see your stories and presence.</p>
