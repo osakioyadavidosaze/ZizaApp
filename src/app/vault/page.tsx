@@ -7,8 +7,11 @@ import { SubpageNav } from "@/components/subpage-nav";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import { isMissingStorageObject } from "@/lib/storage-errors";
 import type { Folder, VaultFile } from "@/lib/database.types";
+import { ProUpgradeModal } from "@/components/pro-upgrade-modal";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024;
+const FREE_STORAGE_LIMIT = 104857600;
+const PRO_STORAGE_LIMIT = 10737418240;
 
 function validateName(value: string, maxLength = 1024) {
   if (!value.trim()) return "Name cannot be empty.";
@@ -42,6 +45,9 @@ export default function VaultPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastUploadTimestampRef = useRef(0);
   const [userId, setUserId] = useState("");
+  const [isPro, setIsPro] = useState(false);
+  const [storageUsed, setStorageUsed] = useState(0);
+  const [storageLimit, setStorageLimit] = useState(FREE_STORAGE_LIMIT);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<VaultFile[]>([]);
   const [folderStack, setFolderStack] = useState<Folder[]>([]);
@@ -53,6 +59,7 @@ export default function VaultPage() {
   const [renameValue, setRenameValue] = useState("");
   const [preview, setPreview] = useState<{ file: VaultFile; url: string | null } | null>(null);
   const [unavailableFileIds, setUnavailableFileIds] = useState<Set<string>>(new Set());
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const currentFolder = folderStack[folderStack.length - 1] ?? null;
 
   const loadEntries = useCallback(async (ownerId: string, folderId: string | null) => {
@@ -84,6 +91,16 @@ export default function VaultPage() {
         return;
       }
       setUserId(data.user.id);
+      const [profileResult, usageResult] = await Promise.all([
+        supabase.from("profiles").select("is_pro,storage_limit_bytes").eq("id", data.user.id).single(),
+        supabase.rpc("get_vault_usage"),
+      ]);
+      if (profileResult.error) throw profileResult.error;
+      if (usageResult.error) throw usageResult.error;
+      const profile = profileResult.data;
+      setIsPro(Boolean(profile.is_pro));
+      setStorageLimit(profile.storage_limit_bytes ?? (profile.is_pro ? PRO_STORAGE_LIMIT : FREE_STORAGE_LIMIT));
+      setStorageUsed(Number(usageResult.data ?? 0));
       await loadEntries(data.user.id, null);
       if (active) setLoading(false);
     }).catch((caught: unknown) => {
@@ -104,6 +121,9 @@ export default function VaultPage() {
     if (!userId) return;
     try {
       await loadEntries(userId, currentFolder?.id ?? null);
+      const { data, error: usageError } = await supabase?.rpc("get_vault_usage") ?? { data: null, error: null };
+      if (usageError) throw usageError;
+      setStorageUsed(Number(data ?? 0));
     } catch (caught) {
       setError(errorMessage(caught, "Could not refresh the vault."));
     }
@@ -136,10 +156,18 @@ export default function VaultPage() {
     if (!selected.length || !supabase || !userId) return;
     setBusy(true);
     setError("");
+    let projectedUsage = storageUsed;
     for (const file of selected) {
       if (file.size > MAX_FILE_SIZE) {
         setError(`${file.name}: files must be 1 GB or smaller.`);
         continue;
+      }
+      if (projectedUsage + file.size > storageLimit) {
+        setError(isPro
+          ? `${file.name}: this upload would exceed your 10 GB vault limit.`
+          : `${file.name}: this upload would exceed your 100 MB free vault limit.`);
+        if (!isPro) setUpgradeOpen(true);
+        break;
       }
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-180) || "file";
       const uploadTimestamp = Math.max(Date.now(), lastUploadTimestampRef.current + 1);
@@ -166,6 +194,9 @@ export default function VaultPage() {
         setError(cleanupError
           ? `${file.name}: ${insertError.message}; cleanup failed: ${cleanupError.message}`
           : `${file.name}: ${insertError.message}`);
+      } else {
+        projectedUsage += file.size;
+        setStorageUsed(projectedUsage);
       }
     }
     await refresh();
@@ -268,6 +299,15 @@ export default function VaultPage() {
           <h1>Your files</h1>
           <p>Original names are preserved. Files are stored privately and shared only when you choose.</p>
         </div>
+        <section className="vault-storage-card" aria-label="Vault storage usage">
+          <div className="vault-storage-heading">
+            <div><strong>Vault storage</strong><span>{formatBytes(storageUsed)} of {formatBytes(storageLimit)} used</span></div>
+            {isPro ? <span className="pro-badge">Ziza Pro</span> : <button className="text-button" type="button" onClick={() => setUpgradeOpen(true)}>Upgrade to Ziza Pro</button>}
+          </div>
+          <div className="storage-progress-track" role="progressbar" aria-label="Vault storage used" aria-valuenow={Math.min(100, Math.round((storageUsed / storageLimit) * 100))} aria-valuemin={0} aria-valuemax={100}>
+            <span style={{ width: `${Math.min(100, Math.max(0, (storageUsed / storageLimit) * 100))}%` }} />
+          </div>
+        </section>
         <div className="vault-toolbar">
           <div className="vault-breadcrumb">
             <button type="button" className="secondary-button" disabled={!folderStack.length} onClick={() => setFolderStack((stack) => stack.slice(0, -1))}>
@@ -334,6 +374,14 @@ export default function VaultPage() {
           </section>
         </div>
       )}
+      {upgradeOpen && <ProUpgradeModal
+        onClose={() => setUpgradeOpen(false)}
+        onVerified={(updatedProfile) => {
+          setIsPro(updatedProfile.is_pro);
+          setStorageLimit(updatedProfile.storage_limit_bytes);
+          void refresh();
+        }}
+      />}
     </main>
   );
 }

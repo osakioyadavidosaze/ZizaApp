@@ -28,6 +28,52 @@ function isSignal(value: unknown): value is Signal {
     && typeof signal.to_user_id === "string";
 }
 
+async function sendCallNotification(
+  supabase: SupabaseClient<Database>,
+  conversationId: string,
+  fromUserId: string,
+  fromName: string,
+  recipientIds: string[],
+  callId: string,
+  mode: CallMode,
+) {
+  const channel = supabase.channel(`ziza:call-notifications:${conversationId}`, {
+    config: { private: true, broadcast: { self: false } },
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => reject(new Error("Call notification authorization timed out.")), 8000);
+      channel.subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          window.clearTimeout(timeout);
+          resolve();
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          window.clearTimeout(timeout);
+          reject(new Error("Call notification authorization failed. Apply supabase/push_notifications.sql."));
+        }
+      });
+    });
+    for (const toUserId of recipientIds) {
+      const result = await channel.send({
+        type: "broadcast",
+        event: "invite",
+        payload: {
+          kind: "invite",
+          conversation_id: conversationId,
+          call_id: callId,
+          from_user_id: fromUserId,
+          from_name: fromName,
+          to_user_id: toUserId,
+          mode,
+        },
+      });
+      if (result !== "ok") throw new Error("Call notification could not be delivered.");
+    }
+  } finally {
+    await supabase.removeChannel(channel);
+  }
+}
+
 function MediaTile({ stream, label, muted = false, audioOnly = false }: { stream: MediaStream; label: string; muted?: boolean; audioOnly?: boolean }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -391,6 +437,24 @@ export function CallControls({
           from_name: displayName,
         });
       }
+      void sendCallNotification(
+        supabase,
+        conversationId,
+        currentUserId,
+        displayName,
+        members.map((member) => member.user_id),
+        callIdRef.current,
+        nextMode,
+      ).catch((caught: unknown) => {
+        onError(caught instanceof Error ? caught.message : "Could not send call notification.");
+      });
+      void supabase.functions.invoke("send-push", {
+        body: { kind: "call", conversation_id: conversationId, call_id: callIdRef.current },
+      }).then(({ error: notificationError }) => {
+        if (notificationError) onError(`Call started, but push delivery failed: ${notificationError.message}`);
+      }).catch((caught: unknown) => {
+        onError(`Call started, but push delivery failed: ${caught instanceof Error ? caught.message : "Unknown notification error."}`);
+      });
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Could not start the call.");
       await finishCall(false, false);

@@ -5,7 +5,9 @@ const {
   BrowserWindow,
   desktopCapturer,
   dialog,
+  ipcMain,
   net,
+  Notification,
   protocol,
   session,
 } = require("electron");
@@ -14,6 +16,27 @@ const appScheme = "ziza";
 const appHost = "app";
 const staticDirectory = path.join(__dirname, "..", "out");
 let handlersRegistered = false;
+
+ipcMain.on("ziza:notification", (event, payload) => {
+  const senderUrl = event.senderFrame?.url ?? "";
+  if (!senderUrl.startsWith(`${appScheme}://${appHost}/`)) return;
+  if (typeof payload?.title !== "string" || typeof payload?.body !== "string") return;
+  const notification = new Notification({
+    title: payload.title.slice(0, 120),
+    body: payload.body.slice(0, 500),
+  });
+  notification.on("click", () => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window || window.isDestroyed()) return;
+    window.show();
+    window.focus();
+    const route = typeof payload.route === "string" && payload.route.startsWith("/") && !payload.route.startsWith("//")
+      ? payload.route
+      : "/chat/";
+    window.webContents.send("ziza:notification-click", route);
+  });
+  notification.show();
+});
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -114,6 +137,7 @@ async function createWindow() {
     minWidth: 360,
     minHeight: 600,
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

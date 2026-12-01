@@ -1,4 +1,6 @@
 import type { Metadata, Viewport } from "next";
+import { NotificationRuntime } from "@/components/notification-runtime";
+import { ZizaToast } from "@/components/ziza-toast";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -31,7 +33,7 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body>{children}</body>
+      <body><NotificationRuntime /><ZizaToast />{children}</body>
     </html>
   );
 }

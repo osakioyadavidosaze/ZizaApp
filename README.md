@@ -58,8 +58,8 @@ The Next.js app uses static export (`output: "export"`). `npm run build` generat
 - **`/`** — Signup/login and post-signup Ziza Number/QR reveal.
 - **`/chat`** — Responsive conversation list and chat, contact requests, exact-number lookup/QR scanning, realtime messages/presence/typing, reactions, replies, edits, deletes, attachments, and voice notes with record, cancel, preview, and retry controls.
 - **`/stories`** — Create text/photo stories and view active stories from accepted contacts.
-- **`/settings`** — Online visibility, read receipts, default disappearing timer, device-local theme, and blocked accounts.
-- **`/vault`** — Private folders and file uploads, safe storage keys, original-name downloads, rename/delete, and special-character-safe filtering.
+- **`/settings`** — Privacy controls, notifications, Pro cosmetics, platform downloads, and blocked accounts.
+- **`/vault`** — Private folders, plan-based storage quotas, original-name downloads, rename/delete, and special-character-safe filtering.
 
 The landing page and settings include Android APK and Windows desktop download links for web users. These links are hidden inside Capacitor and Electron apps.
 
@@ -82,6 +82,25 @@ The vault bucket permits objects up to 1 GiB, subject to the Supabase project's 
 The App Router manifest at `/manifest.webmanifest` and the icons in `public/icons/` enable browser installation over HTTPS. The app uses standalone display mode and mobile safe-area insets; offline use is not configured.
 
 The Capacitor Android project packages the static `out/` site locally. Supabase-backed features still require network access, but the web bundle is not fetched from a hosted URL at runtime. Android declares Internet, microphone, audio-routing, and optional camera permissions. iOS packaging is not included in this repository; enable camera/microphone usage descriptions in the generated iOS app before testing calls.
+
+## Pro cosmetics, Vault quota, and notifications
+
+After applying the normal migrations and `final_fix.sql`, run [`supabase/pro_upgrade.sql`](./supabase/pro_upgrade.sql), [`supabase/paystack_pro.sql`](./supabase/paystack_pro.sql), and [`supabase/push_notifications.sql`](./supabase/push_notifications.sql) in the Supabase SQL Editor. These add Pro entitlements, payment records and server-only payment application, the Vault quota enforcement, the self-scoped native push-token registry, and secure Realtime call-notification policies.
+
+The Free Vault limit is 100 MiB and Ziza Pro is 10 GiB. Pro payments are verified server-side with Paystack before an entitlement or vanity number is applied. The public test key is configured in local `.env.local` and as a code fallback; replace it with `NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY` at build time for production. Never put the Paystack secret key in a `NEXT_PUBLIC_*` variable or commit it. The monthly purchase is a one-time charge granting 30 days and does not auto-renew; automatic renewal requires a configured Paystack subscription plan.
+
+Run [`supabase/functions/verify-paystack`](./supabase/functions/verify-paystack/index.ts) with `npx supabase functions deploy verify-paystack --no-verify-jwt`, then set the server-side secret with `npx supabase secrets set PAYSTACK_SECRET_KEY=sk_test_...`. Configure the Paystack `charge.success` webhook URL as `https://<project-ref>.supabase.co/functions/v1/verify-paystack`; the function validates the webhook signature and rechecks each transaction with Paystack. The SQL enables `pg_cron` to expire monthly Pro access every 15 minutes.
+
+Notifications can be enabled and tested in `/settings`. Web uses the Notification API when the app is open but unfocused; Electron routes notifications through the main process. Web and Electron call alerts use authenticated, conversation-scoped Realtime channels. Android falls back to local notifications while Realtime is active and uses FCM for background delivery. For Android push delivery:
+
+1. Register the Firebase Android app with package ID `com.zizaapp.app` and place its `google-services.json` in `android/app/` (do not commit that file).
+2. Deploy `supabase/functions/send-push` with `npx supabase functions deploy send-push`.
+3. Configure the Supabase Edge Function secrets `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, and `FCM_PRIVATE_KEY` using a Firebase service account permitted to send FCM messages. Never put this private key in a `NEXT_PUBLIC_*` variable or commit it.
+4. Run `npx cap sync android`, rebuild the Android app, then allow notifications in the app's settings. The Android notification channel uses device sound and vibration settings.
+
+Without the Firebase app configuration and Edge Function secrets, Android can still use local notifications while its Realtime connection is active, but cannot receive pushes after Android suspends the app. Web notifications likewise require the app page to remain open; browser push delivery after the page closes is not configured.
+
+Pro themes update the app accent colors. Android Pro icon selections switch among launcher activity aliases; other platforms store the selected icon for account consistency but cannot change their installed launcher icon through this Android-only integration.
 
 Electron loads the same static export through a locked-down `ziza://app` protocol, requests camera/microphone permission only for this app origin, asks the user to select a screen/window for capture, and defaults downloads to the original filename. Build the Windows installer with:
 

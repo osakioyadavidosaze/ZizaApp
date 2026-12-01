@@ -1,7 +1,12 @@
 .next/
 node_modules/
 out/
+dist/
 coverage/
+.idea/
+android/.idea/
+android/app/release/
+android/gradle/gradle-daemon-jvm.properties
 .env*
 !.env.local.example
 *.tsbuildinfo

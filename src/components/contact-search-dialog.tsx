@@ -61,6 +61,12 @@ export function ContactSearchDialog({ onClose, onContact, onRequestSent }: Conta
       hide_online_status: false,
       read_receipts_enabled: true,
       disappearing_messages: "off",
+      is_pro: false,
+      storage_limit_bytes: 104857600,
+      selected_theme: "obsidian",
+      selected_icon: "default",
+      pro_plan: null,
+      pro_expires_at: null,
       created_at: "",
       updated_at: "",
     });

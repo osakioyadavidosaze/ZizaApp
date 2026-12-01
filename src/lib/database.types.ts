@@ -16,6 +16,12 @@ export interface Profile {
   hide_online_status: boolean;
   read_receipts_enabled: boolean;
   disappearing_messages: "off" | "1m" | "1h" | "24h" | "7d";
+  is_pro: boolean;
+  storage_limit_bytes: number;
+  selected_theme: "obsidian" | "royal-gold" | "emerald-matrix" | "sunset-crimson";
+  selected_icon: "default" | "gold" | "stealth" | "neon";
+  pro_plan: "monthly" | "lifetime" | null;
+  pro_expires_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -109,6 +115,21 @@ export interface Database {
       folders: Table<Folder, Pick<Folder, "owner_id" | "name"> & Partial<Pick<Folder, "parent_id">>>;
       files: Table<VaultFile, Pick<VaultFile, "owner_id" | "name" | "storage_path" | "content_type" | "file_size"> & Partial<Pick<VaultFile, "folder_id">>>;
       profiles: Table<Profile>;
+      payments: Table<{
+        id: number;
+        user_id: string;
+        reference: string;
+        amount_kobo: number;
+        currency: "NGN";
+        plan: "monthly" | "lifetime" | "vanity";
+        custom_ziza_number: string | null;
+        status: "success";
+        paid_at: string;
+      }>;
+      push_tokens: Table<
+        { user_id: string; token: string; platform: "android"; updated_at: string },
+        Pick<{ user_id: string; token: string; platform: "android" }, "user_id" | "token" | "platform">
+      >;
       contacts: Table<Contact, Pick<Contact, "user_id" | "contact_id">>;
       conversations: Table<Conversation>;
       conversation_members: Table<ConversationMember>;
@@ -132,8 +153,21 @@ export interface Database {
       mark_message_read: { Args: { p_message_id: string }; Returns: boolean };
       mark_conversation_read: { Args: { p_conversation_id: string }; Returns: undefined };
       is_conversation_member: { Args: { p_conversation_id: string; p_user_id?: string }; Returns: boolean };
+      reserve_ziza_number: { Args: { p_ziza_number: string }; Returns: boolean };
+      apply_paystack_payment: {
+        Args: {
+          p_user_id: string;
+          p_reference: string;
+          p_amount_kobo: number;
+          p_currency: string;
+          p_plan: string;
+          p_custom_ziza_number?: string | null;
+        };
+        Returns: boolean;
+      };
       block_user: { Args: { p_user_id: string }; Returns: undefined };
       unblock_user: { Args: { p_user_id: string }; Returns: undefined };
+      get_vault_usage: { Args: Record<string, never>; Returns: number };
     };
     Enums: {
       contact_status: Contact["status"];

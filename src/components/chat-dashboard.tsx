@@ -2,13 +2,14 @@
 
 import { App } from "@capacitor/app";
 import { Capacitor, type PluginListenerHandle } from "@capacitor/core";
+import { PushNotifications } from "@capacitor/push-notifications";
 import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import React from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText, Flame,
   ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
-  Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy,
+  Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy, Crown,
 } from "lucide-react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { formatZizaNumber } from "@/lib/auth";
@@ -21,6 +22,7 @@ import { isMissingStorageObject } from "@/lib/storage-errors";
 import { VaultShareDialog } from "@/components/vault-share-dialog";
 import { CallControls } from "@/components/call-controls";
 import type { VaultFile } from "@/lib/database.types";
+import { NOTIFICATIONS_ENABLED_KEY, PUSH_TOKEN_KEY } from "@/lib/notifications";
 
 type ChatMessage = Message & {
   tempId?: string;
@@ -918,6 +920,28 @@ export function ChatDashboard() {
 
   async function handleSignOut() {
     if (!supabase) return;
+    const pushToken = localStorage.getItem(PUSH_TOKEN_KEY);
+    if (Capacitor.getPlatform() === "android" && pushToken && profile) {
+      let unregisterError = "";
+      try {
+        await PushNotifications.unregister();
+      } catch (caught) {
+        unregisterError = caught instanceof Error ? caught.message : "Could not unregister Android push notifications.";
+      }
+      const { error: deleteError } = await supabase.from("push_tokens").delete()
+        .eq("user_id", profile.id)
+        .eq("token", pushToken);
+      if (unregisterError && deleteError) {
+        setError(`Could not safely remove push notifications before signing out: ${unregisterError} ${deleteError.message}`);
+        return;
+      }
+      localStorage.removeItem(PUSH_TOKEN_KEY);
+      if (unregisterError || deleteError) {
+        console.error("Could not fully remove the Android push registration.", unregisterError || deleteError?.message);
+      }
+    }
+    localStorage.setItem(NOTIFICATIONS_ENABLED_KEY, "false");
+    window.dispatchEvent(new Event("ziza-notifications-changed"));
     const { error: signOutError } = await supabase.auth.signOut();
     if (signOutError) setError(signOutError.message);
     else router.replace("/");
@@ -1027,6 +1051,15 @@ export function ChatDashboard() {
       };
       upsertMessage(confirmed);
       updateConversationPreview(confirmed);
+      if (confirmed.type !== "call") {
+        void supabase.functions.invoke("send-push", {
+          body: { kind: "message", message_id: confirmed.id },
+        }).then(({ error: notificationError }) => {
+          if (notificationError) setError(`Message sent, but push delivery failed: ${notificationError.message}`);
+        }).catch((caught: unknown) => {
+          setError(`Message sent, but push delivery failed: ${caught instanceof Error ? caught.message : "Unknown notification error."}`);
+        });
+      }
       voiceFilesRef.current.delete(tempId);
       if (confirmed.media_path) uploadedVoicePathsRef.current.delete(confirmed.media_path);
       if (confirmed.media_path) {
@@ -1487,7 +1520,7 @@ export function ChatDashboard() {
           {profile && (
             <div className="own-profile">
               <Avatar name={profile.display_name} url={profile.avatar_url} className="avatar-sm" />
-              <div className="own-details"><strong>{profile.display_name}</strong><span>{formatZizaNumber(profile.ziza_number)}</span></div>
+              <div className="own-details"><strong>{profile.display_name}{profile.is_pro && <span className="pro-badge chat-pro-badge"><Crown size={10} /> Pro</span>}</strong><span>{formatZizaNumber(profile.ziza_number)}</span></div>
               <button className="copy-mini" title={copied ? "Copied" : "Copy Ziza Number"} onClick={() => void copyMyNumber()}>{copied ? <Check size={14} /> : <CopyIcon />}</button>
             </div>
           )}
@@ -1587,7 +1620,7 @@ export function ChatDashboard() {
               <button className="icon-button back-to-list" aria-label="Back to chats" onClick={() => { mobileChatOpenRef.current = false; setMobileChatOpen(false); }}><ArrowLeft size={18} /></button>
               <div className="chat-person">
                 <Avatar name={activeChat.title} url={activeChat.person.avatar_url} />
-                <div className="chat-person-copy"><strong>{activeChat.title}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> <span className="ziza-number-pill"><Phone size={10} /> {formatZizaNumber(activeChat.person.ziza_number)}</span></>}</span></div>
+                <div className="chat-person-copy"><strong>{activeChat.title}{activeChat.conversation.type === "direct" && activeChat.person.is_pro && <span className="pro-badge chat-pro-badge"><Crown size={10} /> Pro</span>}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> <span className="ziza-number-pill"><Phone size={10} /> {formatZizaNumber(activeChat.person.ziza_number)}</span></>}</span></div>
               </div>
               <div className="chat-top-actions">
                 {streakState(activeChat.streak).count > 0 && <div className="chat-streak-pill"><Flame size={15} /><b>{streakState(activeChat.streak).count}</b><span>{streakState(activeChat.streak).warning ? "Expires soon" : "day streak"}</span></div>}
