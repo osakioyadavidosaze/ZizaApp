@@ -11,6 +11,10 @@ type CallStatus = "idle" | "calling" | "connected";
 type CallConnectionStatus = "connecting" | "connected" | "reconnecting";
 type CandidateSide = "caller" | "callee";
 
+const googleStunServers: RTCIceServer[] = [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+];
+
 function descriptionToJson(description: RTCSessionDescription | RTCSessionDescriptionInit): Json {
   return { type: description.type, sdp: description.sdp ?? "" };
 }
@@ -35,28 +39,53 @@ function parseCandidate(value: Json): RTCIceCandidateInit | null {
   };
 }
 
-function isIceServer(value: unknown): value is RTCIceServer {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const server = value as Record<string, unknown>;
-  const urls = server.urls;
-  return (typeof urls === "string" || (Array.isArray(urls) && urls.every((url) => typeof url === "string")))
-    && (server.username === undefined || typeof server.username === "string")
-    && (server.credential === undefined || typeof server.credential === "string");
+function sanitizeIceServers(value: unknown): RTCIceServer[] {
+  const sanitized = googleStunServers.map((server) => ({ urls: [...(server.urls as string[])] }));
+  const seenUrls = new Set((sanitized[0].urls as string[]));
+  if (!Array.isArray(value)) return sanitized;
+
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const server = entry as Record<string, unknown>;
+    const rawUrls = typeof server.urls === "string"
+      ? [server.urls]
+      : Array.isArray(server.urls)
+        ? server.urls.filter((url): url is string => typeof url === "string")
+        : [];
+    const username = typeof server.username === "string" ? server.username.trim() : "";
+    const credential = typeof server.credential === "string" ? server.credential.trim() : "";
+    const hasCredentials = username.length > 0 && credential.length > 0;
+    const urls = rawUrls.map((rawUrl) => rawUrl.trim()).filter((url) => {
+      const match = /^(stun|stuns|turn|turns):(.+)$/i.exec(url);
+      if (!match) return false;
+      const endpoint = match[2].split("?")[0];
+      if (!endpoint || endpoint.startsWith("/") || endpoint.startsWith(":") || /\s/.test(endpoint)) return false;
+      return (match[1].toLowerCase() === "stun" || match[1].toLowerCase() === "stuns" || hasCredentials)
+        && !seenUrls.has(url);
+    });
+    if (!urls.length) continue;
+
+    urls.forEach((url) => seenUrls.add(url));
+    const includesTurn = urls.some((url) => /^turns?:/i.test(url));
+    sanitized.push({
+      urls,
+      ...(includesTurn ? { username, credential } : {}),
+    });
+  }
+  return sanitized;
 }
 
-function isIceServerResponse(value: unknown): value is { iceServers: RTCIceServer[] } {
+function isIceServerResponse(value: unknown): value is { iceServers: unknown[] } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const iceServers = (value as Record<string, unknown>).iceServers;
-  return Array.isArray(iceServers) && iceServers.length > 0 && iceServers.every(isIceServer);
+  return Array.isArray(iceServers);
 }
 
 async function getIceServers(
   supabase: SupabaseClient<Database>,
   onError: (message: string) => void,
 ): Promise<RTCIceServer[]> {
-  const iceServers: RTCIceServer[] = [
-    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
-  ];
+  const iceServers: unknown[] = [];
   const turnUrls = (process.env.NEXT_PUBLIC_TURN_URL ?? "")
     .split(",")
     .map((url) => url.trim())
@@ -81,21 +110,21 @@ async function getIceServers(
   } catch (caught) {
     console.warn("Could not retrieve Cloudflare TURN credentials.", caught);
     onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
-    return iceServers;
+    return sanitizeIceServers(iceServers);
   }
   if (error) {
     console.warn("Could not retrieve Cloudflare TURN credentials.", error);
     onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
-    return iceServers;
+    return sanitizeIceServers(iceServers);
   }
   if (!isIceServerResponse(data)) {
     console.warn("The TURN credentials function returned an invalid ICE server list.");
     onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
-    return iceServers;
+    return sanitizeIceServers(iceServers);
   }
 
-  iceServers.push(...data.iceServers);
-  return iceServers;
+  iceServers.push(...sanitizeIceServers(data.iceServers));
+  return sanitizeIceServers(iceServers);
 }
 
 async function sendCallNotification(
@@ -317,7 +346,7 @@ export function CallControls({
 
     const creationVersion = peerCreationVersionRef.current;
     const creation = (async () => {
-      const iceServers = await getIceServers(supabase, onError);
+      const iceServers = sanitizeIceServers(await getIceServers(supabase, onError));
       if (creationVersion !== peerCreationVersionRef.current || !callIdRef.current) {
         throw new Error("Call ended before the peer connection was ready.");
       }
