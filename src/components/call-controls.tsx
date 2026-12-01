@@ -11,9 +11,18 @@ type CallStatus = "idle" | "calling" | "connected";
 type CallConnectionStatus = "connecting" | "connected" | "reconnecting";
 type CandidateSide = "caller" | "callee";
 
-const googleStunServers: RTCIceServer[] = [
+const fallbackStunServers: RTCIceServer[] = [
+  { urls: ["stun:stun.cloudflare.com:3478"] },
   { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
 ];
+
+const CALL_SIGNAL_MAX_AGE_MS = 45_000;
+
+function isRecentCallSignal(createdAt: unknown): boolean {
+  if (typeof createdAt !== "string") return false;
+  const timestamp = Date.parse(createdAt);
+  return Number.isFinite(timestamp) && Date.now() - timestamp <= CALL_SIGNAL_MAX_AGE_MS;
+}
 
 function descriptionToJson(description: RTCSessionDescription | RTCSessionDescriptionInit): Json {
   return { type: description.type, sdp: description.sdp ?? "" };
@@ -40,8 +49,8 @@ function parseCandidate(value: Json): RTCIceCandidateInit | null {
 }
 
 function sanitizeIceServers(value: unknown): RTCIceServer[] {
-  const sanitized = googleStunServers.map((server) => ({ urls: [...(server.urls as string[])] }));
-  const seenUrls = new Set((sanitized[0].urls as string[]));
+  const sanitized = fallbackStunServers.map((server) => ({ urls: [...(server.urls as string[])] }));
+  const seenUrls = new Set(fallbackStunServers.flatMap((server) => server.urls as string[]));
   if (!Array.isArray(value)) return sanitized;
 
   for (const entry of value) {
@@ -75,10 +84,12 @@ function sanitizeIceServers(value: unknown): RTCIceServer[] {
   return sanitized;
 }
 
-function isIceServerResponse(value: unknown): value is { iceServers: unknown[] } {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+function getIceServerEntries(value: unknown): unknown[] | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const iceServers = (value as Record<string, unknown>).iceServers;
-  return Array.isArray(iceServers);
+  if (Array.isArray(iceServers)) return iceServers;
+  if (typeof iceServers === "object" && iceServers !== null) return [iceServers];
+  return null;
 }
 
 async function getIceServers(
@@ -117,13 +128,14 @@ async function getIceServers(
     onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
     return sanitizeIceServers(iceServers);
   }
-  if (!isIceServerResponse(data)) {
+  const cloudflareIceServers = getIceServerEntries(data);
+  if (!cloudflareIceServers) {
     console.warn("The TURN credentials function returned an invalid ICE server list.");
     onError("Cloudflare TURN credentials are unavailable; trying the configured ICE fallback.");
     return sanitizeIceServers(iceServers);
   }
 
-  iceServers.push(...sanitizeIceServers(data.iceServers));
+  iceServers.push(...sanitizeIceServers(cloudflareIceServers));
   return sanitizeIceServers(iceServers);
 }
 
@@ -174,11 +186,12 @@ async function sendCallNotification(
   }
 }
 
-function MediaTile({ stream, label, audioOnly = false, remote = false }: {
+function MediaTile({ stream, label, audioOnly = false, remote = false, peerId }: {
   stream: MediaStream;
   label: string;
   audioOnly?: boolean;
   remote?: boolean;
+  peerId?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   useEffect(() => {
@@ -189,7 +202,7 @@ function MediaTile({ stream, label, audioOnly = false, remote = false }: {
   }, [stream]);
   return (
     <div className={`call-media-tile ${audioOnly ? "audio-only" : ""}`}>
-      {!audioOnly && <video className={remote ? "call-remote-video" : undefined} ref={videoRef} autoPlay playsInline muted />}
+      {!audioOnly && <video className={remote ? "call-remote-video" : undefined} data-peer-id={peerId} ref={videoRef} autoPlay playsInline muted />}
       {audioOnly && <span className="call-audio-avatar"><Phone size={24} /></span>}
       <span>{label}</span>
     </div>
@@ -228,12 +241,13 @@ export function CallControls({
   const peersRef = useRef(new Map<string, RTCPeerConnection>());
   const peerCreationsRef = useRef(new Map<string, Promise<RTCPeerConnection>>());
   const peerCreationVersionRef = useRef(0);
-  const pendingCandidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
+  const pendingCandidatesRef = useRef(new Map<string, Array<{ signalId: string; candidate: RTCIceCandidateInit }>>());
+  const pendingLocalCandidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
   const signalIdsByPeerRef = useRef(new Map<string, string>());
   const signalRowsRef = useRef(new Map<string, CallSignal>());
   const peerBySignalIdRef = useRef(new Map<string, string>());
   const candidateSidesRef = useRef(new Map<string, CandidateSide>());
-  const appliedCandidatesRef = useRef(new Map<string, Set<string>>());
+  const seenCandidatesRef = useRef(new Map<string, Set<string>>());
   const signalChannelsRef = useRef(new Map<string, RealtimeChannel>());
   const signalPollTimersRef = useRef(new Map<string, number>());
   const signalReadErrorsRef = useRef(new Set<string>());
@@ -290,8 +304,8 @@ export function CallControls({
     signalRowsRef.current.set(row.id, row);
     peerBySignalIdRef.current.set(row.id, peerId);
     candidateSidesRef.current.set(peerId, side);
-    const pending = pendingCandidatesRef.current.get(peerId) ?? [];
-    pendingCandidatesRef.current.delete(peerId);
+    const pending = pendingLocalCandidatesRef.current.get(peerId) ?? [];
+    pendingLocalCandidatesRef.current.delete(peerId);
     for (const candidate of pending) void appendCandidate(row.id, candidate, side);
   }, [appendCandidate]);
 
@@ -313,6 +327,7 @@ export function CallControls({
       peersRef.current.delete(peerId);
     }
     pendingCandidatesRef.current.delete(peerId);
+    pendingLocalCandidatesRef.current.delete(peerId);
     remoteStreamsRef.current.delete(peerId);
     setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
     updateConnectionStatus();
@@ -362,9 +377,9 @@ export function CallControls({
           if (signalId && side) {
             void appendCandidate(signalId, candidate, side);
           } else {
-            const queued = pendingCandidatesRef.current.get(peerId) ?? [];
+            const queued = pendingLocalCandidatesRef.current.get(peerId) ?? [];
             queued.push(candidate);
-            pendingCandidatesRef.current.set(peerId, queued);
+            pendingLocalCandidatesRef.current.set(peerId, queued);
           }
         }
       };
@@ -387,10 +402,36 @@ export function CallControls({
         }
         remoteStreamsRef.current.set(peerId, stream);
         setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
+        const remoteVideo = [...document.querySelectorAll<HTMLVideoElement>(".call-remote-video")]
+          .find((element) => element.dataset.peerId === peerId);
+        if (remoteVideo) {
+          remoteVideo.srcObject = stream;
+          void remoteVideo.play().catch(() => {});
+        }
+        window.requestAnimationFrame(() => {
+          const video = [...document.querySelectorAll<HTMLVideoElement>(".call-remote-video")]
+            .find((element) => element.dataset.peerId === peerId);
+          if (video) {
+            video.srcObject = stream;
+            void video.play().catch(() => {});
+          }
+        });
         resumeRemotePlayback();
       };
-      peer.oniceconnectionstatechange = updateConnectionStatus;
+      peer.oniceconnectionstatechange = () => {
+        console.info("[Call] ICE connection state changed.", {
+          peerId,
+          callId: callIdRef.current,
+          state: peer.iceConnectionState,
+        });
+        updateConnectionStatus();
+      };
       peer.onconnectionstatechange = () => {
+        console.info("[Call] Peer connection state changed.", {
+          peerId,
+          callId: callIdRef.current,
+          state: peer.connectionState,
+        });
         if (peer.connectionState === "connected") changeStatus("connected");
         updateConnectionStatus();
         if (peer.connectionState === "closed") closePeer(peerId);
@@ -462,11 +503,12 @@ export function CallControls({
 
     closeAllPeers();
     pendingCandidatesRef.current.clear();
+    pendingLocalCandidatesRef.current.clear();
     signalIdsByPeerRef.current.clear();
     signalRowsRef.current.clear();
     peerBySignalIdRef.current.clear();
     candidateSidesRef.current.clear();
-    appliedCandidatesRef.current.clear();
+    seenCandidatesRef.current.clear();
     signalReadErrorsRef.current.clear();
     processingSignalRowsRef.current.clear();
     remoteStreamsRef.current.clear();
@@ -512,20 +554,42 @@ export function CallControls({
 
   const applyRemoteCandidates = useCallback(async (row: CallSignal, peerId: string) => {
     const peer = peersRef.current.get(peerId);
-    if (!peer?.remoteDescription) return;
+    if (!peer) return;
     const remoteCandidates = initiatedRef.current ? row.callee_candidates : row.caller_candidates;
-    const applied = appliedCandidatesRef.current.get(row.id) ?? new Set<string>();
-    appliedCandidatesRef.current.set(row.id, applied);
+    const seen = seenCandidatesRef.current.get(row.id) ?? new Set<string>();
+    seenCandidatesRef.current.set(row.id, seen);
     for (const value of remoteCandidates) {
       const candidate = parseCandidate(value);
       if (!candidate) continue;
       const key = JSON.stringify(candidate);
-      if (applied.has(key)) continue;
-      applied.add(key);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!peer.remoteDescription) {
+        const queued = pendingCandidatesRef.current.get(peerId) ?? [];
+        queued.push({ signalId: row.id, candidate });
+        pendingCandidatesRef.current.set(peerId, queued);
+        continue;
+      }
       try {
         await peer.addIceCandidate(candidate);
       } catch (caught) {
+        seen.delete(key);
         onError(caught instanceof Error ? caught.message : "Could not add a call network candidate.");
+      }
+    }
+  }, [onError]);
+
+  const flushPendingCandidates = useCallback(async (peerId: string) => {
+    const peer = peersRef.current.get(peerId);
+    if (!peer?.remoteDescription) return;
+    const pending = pendingCandidatesRef.current.get(peerId) ?? [];
+    pendingCandidatesRef.current.delete(peerId);
+    for (const { signalId, candidate } of pending) {
+      try {
+        await peer.addIceCandidate(candidate);
+      } catch (caught) {
+        seenCandidatesRef.current.get(signalId)?.delete(JSON.stringify(candidate));
+        onError(caught instanceof Error ? caught.message : "Could not add a queued call network candidate.");
       }
     }
   }, [onError]);
@@ -555,6 +619,7 @@ export function CallControls({
         if (!answer) throw new Error("The accepted call has an invalid SDP answer.");
         await peer.setRemoteDescription(new RTCSessionDescription(answer));
         if (row.call_id !== callIdRef.current) return;
+        await flushPendingCandidates(peerId);
         changeStatus("connected");
       }
       await applyRemoteCandidates(row, peerId);
@@ -565,7 +630,7 @@ export function CallControls({
     } finally {
       processingSignalRowsRef.current.delete(row.id);
     }
-  }, [applyRemoteCandidates, changeStatus, closePeer, finishCall, onError]);
+  }, [applyRemoteCandidates, changeStatus, closePeer, finishCall, flushPendingCandidates, onError]);
 
   signalRowHandlerRef.current = (row) => { void processCallSignalRow(row); };
 
@@ -635,13 +700,16 @@ export function CallControls({
       .eq("callee_id", currentUserId)
       .single();
     if (error) throw error;
-    if (row.status !== "ringing") throw new Error("This call has already ended.");
+    if (row.status !== "ringing" || !isRecentCallSignal(row.created_at)) {
+      throw new Error("This call has already ended or expired.");
+    }
     const offer = parseDescription(row.offer);
     if (!offer) throw new Error("The caller's SDP offer is invalid.");
 
     const peer = await createPeer(handoff.callerId);
     registerSignalRow(handoff.callerId, row, "callee");
     await peer.setRemoteDescription(new RTCSessionDescription(offer));
+    await flushPendingCandidates(handoff.callerId);
     await applyRemoteCandidates(row, handoff.callerId);
     const answer = await peer.createAnswer();
     await peer.setLocalDescription(answer);
@@ -657,7 +725,7 @@ export function CallControls({
     signalRowsRef.current.set(row.id, acceptedRow);
     watchCallSignal(row.id);
     changeStatus("connected");
-  }, [applyRemoteCandidates, changeStatus, conversationId, createPeer, currentUserId, registerSignalRow, supabase, watchCallSignal]);
+  }, [applyRemoteCandidates, changeStatus, conversationId, createPeer, currentUserId, flushPendingCandidates, registerSignalRow, supabase, watchCallSignal]);
 
   useEffect(() => {
     const activate = () => {
@@ -708,6 +776,16 @@ export function CallControls({
         .neq("user_id", currentUserId);
       if (membersError) throw membersError;
       if (!members?.length) throw new Error("This conversation has no other members to call.");
+      const { data: priorSignals, error: priorSignalsError } = await supabase
+        .from("call_signals")
+        .select("id")
+        .in("status", ["ringing", "accepted"])
+        .or(`caller_id.eq.${currentUserId},callee_id.eq.${currentUserId}`);
+      if (priorSignalsError) throw priorSignalsError;
+      for (const signal of priorSignals ?? []) {
+        const { error: endError } = await supabase.rpc("end_call_signal", { p_signal_id: signal.id });
+        if (endError) throw endError;
+      }
       callIdRef.current = crypto.randomUUID();
       callStartedAtRef.current = Date.now();
       initiatedRef.current = true;
@@ -854,7 +932,7 @@ export function CallControls({
             </header>
             <div className="call-media-grid">
               {localStreamRef.current && mode === "video" && <MediaTile stream={localStreamRef.current} label="You" />}
-              {Object.entries(remoteStreams).map(([peerId, stream]) => <MediaTile key={peerId} stream={stream} label={!initiatedRef.current ? callerName : "Participant"} audioOnly={!stream.getVideoTracks().length} remote />)}
+              {Object.entries(remoteStreams).map(([peerId, stream]) => <MediaTile key={peerId} stream={stream} label={!initiatedRef.current ? callerName : "Participant"} audioOnly={!stream.getVideoTracks().length} remote peerId={peerId} />)}
               {status === "calling" && !Object.keys(remoteStreams).length && <div className="call-ringing"><span className="button-spinner" /><span>Waiting for participants…</span></div>}
             </div>
             <div className="call-actions">

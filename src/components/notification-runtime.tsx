@@ -35,6 +35,14 @@ type IncomingCall = {
   mode: "audio" | "video";
 };
 
+const CALL_SIGNAL_MAX_AGE_MS = 45_000;
+
+function isRecentCallSignal(createdAt: unknown): boolean {
+  if (typeof createdAt !== "string") return false;
+  const timestamp = Date.parse(createdAt);
+  return Number.isFinite(timestamp) && Date.now() - timestamp <= CALL_SIGNAL_MAX_AGE_MS;
+}
+
 function isIncomingMessage(value: unknown): value is Message {
   if (typeof value !== "object" || value === null) return false;
   const row = value as Record<string, unknown>;
@@ -49,6 +57,7 @@ function getIncomingCallSignal(value: unknown, userId: string, conversationId: s
   const signal = value as Record<string, unknown>;
   const isRow = typeof signal.id === "string"
     && signal.status === "ringing"
+    && isRecentCallSignal(signal.created_at)
     && signal.callee_id === userId
     && (signal.call_type === "audio" || signal.call_type === "video");
   const signalId = isRow ? signal.id : signal.signal_id;
@@ -212,11 +221,11 @@ export function NotificationRuntime() {
       if (!callSignal || !conversations.has(conversationId) || incomingCallRef.current) return;
       const { data: currentSignal, error: signalError } = await supabase
         .from("call_signals")
-        .select("status")
+        .select("status,created_at")
         .eq("id", callSignal.signal_id)
         .maybeSingle();
       if (signalError) throw signalError;
-      if (!currentSignal || currentSignal.status !== "ringing") return;
+      if (!currentSignal || currentSignal.status !== "ringing" || !isRecentCallSignal(currentSignal.created_at)) return;
       const caller = await supabase
         .from("profiles")
         .select("display_name,ziza_number,avatar_url")
@@ -326,6 +335,7 @@ export function NotificationRuntime() {
           })
           .on("postgres_changes", { event: "UPDATE", schema: "public", table: "call_signals", filter: `callee_id=eq.${userId}` }, (payload) => {
             const row = payload.new as CallSignal;
+            if (!isRecentCallSignal(row.created_at)) return;
             if (row.status !== "ringing" && incomingCallRef.current?.signal_id === row.id) {
               incomingCallRef.current = null;
               setAcceptingCall(false);
@@ -443,7 +453,7 @@ export function NotificationRuntime() {
     const pollCallStatus = async () => {
       const { data, error } = await supabase
         .from("call_signals")
-        .select("status")
+        .select("status,created_at")
         .eq("id", incomingCall.signal_id)
         .maybeSingle();
       if (error) {
@@ -453,7 +463,7 @@ export function NotificationRuntime() {
         }
         return;
       }
-      if (active && data && data.status !== "ringing") {
+      if (active && data && (data.status !== "ringing" || !isRecentCallSignal(data.created_at))) {
         incomingCallRef.current = null;
         setAcceptingCall(false);
         setIncomingCall(null);
@@ -616,11 +626,11 @@ export function NotificationRuntime() {
         .eq("callee_id", userId)
         .maybeSingle();
       if (signalError) throw signalError;
-      if (!signal || signal.status !== "ringing"
+      if (!signal || signal.status !== "ringing" || !isRecentCallSignal(signal.created_at)
         || signal.call_id !== incomingCall.call_id
         || signal.conversation_id !== incomingCall.conversation_id
         || signal.caller_id !== incomingCall.from_user_id) {
-        throw new Error("This call has already ended.");
+        throw new Error("This call has already ended or expired.");
       }
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone and camera access is not available in this app.");
