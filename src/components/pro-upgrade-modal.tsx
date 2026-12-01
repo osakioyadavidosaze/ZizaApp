@@ -6,7 +6,7 @@ import type { Profile } from "@/lib/database.types";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 const PAYSTACK_PUBLIC_KEY = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim()
-  || "pk_test_abc9a940bb2229a56aebb0e7ebd98f8fdf0a8d7d";
+  || "pk_live_00739a786949d26ae21d52a34cc729c6da82c801";
 
 type Plan = "monthly" | "lifetime" | "vanity";
 type CheckoutTransaction = { reference: string };
