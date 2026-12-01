@@ -8,8 +8,9 @@ import { Avatar } from "@/components/ui/avatar";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { Profile, Story } from "@/lib/database.types";
 import { compressImage } from "@/lib/compress-image";
+import { isMissingStorageObject } from "@/lib/storage-errors";
 
-type StoryView = Story & { person: Profile & Record<string, unknown>; signedUrl: string | null; remainingMs: number };
+type StoryView = Story & { person: Profile & Record<string, unknown>; signedUrl: string | null; mediaUnavailable: boolean; remainingMs: number };
 
 export default function StoriesPage() {
   const router = useRouter();
@@ -57,12 +58,17 @@ export default function StoriesPage() {
       const person = profileMap.get(story.user_id);
       if (!person) return null;
       let signedUrl: string | null = null;
+      let mediaUnavailable = false;
       if (story.media_path) {
         const { data, error: signedUrlError } = await supabase.storage.from("story-media").createSignedUrl(story.media_path, 15 * 60);
-        if (signedUrlError) throw signedUrlError;
-        signedUrl = data.signedUrl;
+        if (signedUrlError) {
+          if (!isMissingStorageObject(signedUrlError)) throw signedUrlError;
+          mediaUnavailable = true;
+        } else {
+          signedUrl = data?.signedUrl ?? null;
+        }
       }
-      return { ...story, person, signedUrl, remainingMs: Math.max(0, new Date(story.expires_at).getTime() - Date.now()) };
+      return { ...story, person, signedUrl, mediaUnavailable, remainingMs: Math.max(0, new Date(story.expires_at).getTime() - Date.now()) };
     }))).filter((story): story is StoryView => story !== null);
 
     if (mountedRef.current) {
@@ -149,7 +155,7 @@ export default function StoriesPage() {
     const { error: insertError } = await supabase.from("stories").insert({
       user_id: userId,
       type: file ? "image" : "text",
-      content: text.trim() || null,
+      content: text || null,
       media_path: mediaPath,
     });
     setPosting(false);
@@ -185,7 +191,7 @@ export default function StoriesPage() {
         </form>
 
         <div className="stories-section-title"><div><Sparkles size={16} /><h2>From your circle</h2></div><span>Visible to accepted contacts</span></div>
-        {loading ? <div className="settings-card"><LoaderCircle size={16} className="spin-icon" /> Loading stories…</div> : contactStories.length ? <div className="story-grid">{contactStories.map((story) => <StoryCard key={story.id} story={story} />)}</div> : <div className="stories-empty">No stories yet. When your accepted contacts share a moment, you’ll find it here.</div>}
+        {loading ? <div className="story-grid story-skeleton-grid" aria-label="Loading stories">{Array.from({ length: 3 }, (_, index) => <div className="story-card story-skeleton" key={index}><i /><b /><span /></div>)}</div> : contactStories.length ? <div className="story-grid">{contactStories.map((story) => <StoryCard key={story.id} story={story} />)}</div> : <div className="stories-empty">No stories yet. When your accepted contacts share a moment, you’ll find it here.</div>}
 
         {myStories.length > 0 && <><div className="stories-section-title my-stories-title"><div><Clock3 size={15} /><h2>Your active stories</h2></div></div><div className="story-grid">{myStories.map((story) => <StoryCard key={story.id} story={story} />)}</div></>}
       </section>
@@ -194,12 +200,13 @@ export default function StoriesPage() {
 }
 
 function StoryCard({ story }: { story: StoryView }) {
+  const [imageUnavailable, setImageUnavailable] = useState(story.mediaUnavailable);
   const remaining = story.remainingMs;
   const hours = Math.floor(remaining / (60 * 60 * 1000));
   return (
     <article className="story-card">
       <div className="story-author"><Avatar name={story.person.display_name} url={story.person.avatar_url} /><span><strong>{story.person.display_name}</strong><small>{hours ? `${hours}h left` : "Less than an hour left"}</small></span></div>
-      {story.signedUrl && <img className="story-image" src={story.signedUrl} alt={`Story from ${story.person.display_name}`} />}
+      {story.signedUrl && !imageUnavailable ? <img className="story-image" src={story.signedUrl} alt={`Story from ${story.person.display_name}`} onError={() => setImageUnavailable(true)} /> : story.media_path ? <div className="story-media-fallback">This story photo is no longer available.</div> : null}
       {story.content && <p>{story.content}</p>}
       <span className="story-created">{new Date(story.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>
     </article>

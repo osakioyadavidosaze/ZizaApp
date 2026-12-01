@@ -104,7 +104,7 @@ export default function SettingsPage() {
       <section className="subpage-content">
         <div className="subpage-title"><span className="auth-kicker">YOUR SPACE, YOUR RULES</span><h1>Privacy & settings</h1><p>Choose what you share and how Ziza feels on this device.</p></div>
         {error && <div className="inline-error" role="alert">{error}</div>}
-        {loading ? <div className="settings-card"><LoaderCircle size={17} className="spin-icon" /> Loading preferences…</div> : profile && (
+        {loading ? <div className="settings-skeleton-list" aria-label="Loading preferences">{Array.from({ length: 3 }, (_, index) => <div className="settings-skeleton-card" key={index}><b /><span /><span /></div>)}</div> : profile && (
           <>
             <section className="settings-card">
               <h2>Privacy</h2><p>Your choices are saved to your Ziza account.</p>

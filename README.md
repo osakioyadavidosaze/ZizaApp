@@ -12,6 +12,8 @@ npx supabase link --project-ref YOUR_PROJECT_REF
 npx supabase db push
 ```
 
+After the migrations are applied, run [`supabase/final_fix.sql`](./supabase/final_fix.sql) once in the Supabase SQL Editor. It safely aligns Vault access, storage policies, and Realtime publication settings for deployments that have older or partially applied schema fixes.
+
 The migrations provide:
 
 - A permanent, randomly generated, unique 10-digit Ziza Number on Auth signup. The database stores digits only; format it as `XXX-XXX-XXXX` for display.

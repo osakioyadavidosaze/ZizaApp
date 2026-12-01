@@ -210,6 +210,8 @@ a { color: inherit; text-decoration: none; }
 .message-meta { margin: 5px 0 0; display: flex; justify-content: flex-end; align-items: center; gap: 5px; color: #aaa4bd; font-size: 8px; }
 .edited-label { color: #a7aec0; font-size: 8px; }
 .message-ticks { color: #9e8ae0; }
+.message-ticks.delivered { color: #a4afc4; }
+.message-ticks.read { color: #b49bff; filter: drop-shadow(0 0 5px rgba(167, 139, 250, .4)); }
 .message-retry { margin-top: 5px; padding: 3px 7px; border: 1px solid rgba(251, 113, 133, .25); border-radius: 7px; color: #ff9aa9; background: rgba(251, 113, 133, .08); font-size: 9px; cursor: pointer; }
 .message-actions { opacity: 0; display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; background: #151d2e; transition: opacity .15s; }
 .message-line:hover .message-actions, .message-actions:focus-within { opacity: 1; }
@@ -546,26 +548,19 @@ body.light-theme .own .message-bubble { color: #fff; background: linear-gradient
 .voice-waveform {
   display: flex;
   align-items: center;
-  gap: 2px;
+  justify-content: space-between;
+  gap: 3px;
   height: 24px;
-  margin-left: 6px;
 }
-.voice-waveform bar {
+.voice-waveform span {
   display: inline-block;
   width: 3px;
-  background: linear-gradient(180deg, #a78bfa, #8b5cf6);
+  flex: 1;
+  background: rgba(176, 164, 211, .42);
   border-radius: 2px;
-  animation: voice-bounce 1.2s ease-in-out infinite;
 }
-.voice-waveform bar:nth-child(2) { animation-delay: 0.15s; }
-.voice-waveform bar:nth-child(3) { animation-delay: 0.3s; }
-.voice-waveform bar:nth-child(4) { animation-delay: 0.45s; }
-.voice-waveform bar:nth-child(5) { animation-delay: 0.6s; }
-
-@keyframes voice-bounce {
-  0%, 100% { height: 4px; opacity: 0.4; }
-  50% { height: 20px; opacity: 1; }
-}
+.voice-waveform span.played { background: linear-gradient(180deg, #c4b5fd, #8b5cf6); }
+.voice-player-track input.voice-progress { width: 100%; height: 4px; margin: 0; accent-color: #b7a0ff; cursor: pointer; }
 
 .mobile-bottom-tabs {
   position: fixed;
@@ -607,5 +602,89 @@ body.light-theme .own .message-bubble { color: #fff; background: linear-gradient
 
 @media (max-width: 767px) {
   .app-shell { padding-bottom: 70px; }
+  .app-shell.mobile-chat-open { padding-bottom: 0; }
+  .app-shell.mobile-chat-open .mobile-bottom-tabs { display: none; }
   .call-media-grid { grid-template-columns: 1fr; }
+  .chat-main { height: 100%; }
+}
+
+.subpage-title h1 {
+  color: #f5f2ff;
+  background: linear-gradient(100deg, #f5f2ff 20%, #c4b1ff 82%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.settings-card, .vault-list, .story-form, .story-card {
+  box-shadow: 0 12px 35px rgba(0, 0, 0, .13), inset 0 1px rgba(255, 255, 255, .018);
+}
+.call-card {
+  border-color: rgba(179, 150, 255, .25);
+  background: radial-gradient(ellipse at 75% 0%, rgba(128, 83, 237, .12), transparent 46%), linear-gradient(155deg, #171e32, #101625);
+}
+.call-media-tile { border: 1px solid rgba(187, 170, 255, .12); box-shadow: 0 8px 26px rgba(0, 0, 0, .22); }
+.message-line { animation: message-fade-in .22s cubic-bezier(.2, .75, .25, 1) both; }
+.message-bubble { transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.message-line:hover .message-bubble { border-color: rgba(190, 169, 255, .22); box-shadow: 0 8px 22px rgba(0, 0, 0, .17); }
+.reaction-chip { min-height: 23px; padding-inline: 8px; background: rgba(34, 28, 54, .9); }
+.message-placeholder, .story-media-fallback, .media-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  border: 1px dashed rgba(190, 177, 220, .16);
+  border-radius: 10px;
+  color: #a7afc2;
+  background: rgba(11, 15, 27, .45);
+  font-size: 10px;
+}
+.media-fallback { min-height: 220px; flex-direction: column; color: #b5a6de; }
+.media-fallback span { color: #8993a9; }
+.media-unavailable-label { color: #c3a9ff; font-style: normal; }
+.vault-skeleton-list { overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: #141c2e; }
+.vault-skeleton-row, .chat-skeleton-row {
+  min-height: 61px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.vault-skeleton-row:last-child { border-bottom: 0; }
+.vault-skeleton-row > i, .chat-skeleton-row > i {
+  width: 35px;
+  height: 35px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: linear-gradient(100deg, #1a2336 20%, #29334b 45%, #1a2336 70%);
+  background-size: 220% 100%;
+  animation: skeleton-shimmer 1.35s ease-in-out infinite;
+}
+.vault-skeleton-row > span, .chat-skeleton-row > span { flex: 1; display: grid; gap: 8px; }
+.vault-skeleton-row b, .vault-skeleton-row small, .chat-skeleton-row b, .chat-skeleton-row small,
+.settings-skeleton-card b, .settings-skeleton-card span, .story-skeleton > b, .story-skeleton > span {
+  display: block;
+  height: 8px;
+  border-radius: 8px;
+  background: linear-gradient(100deg, #1a2336 20%, #29334b 45%, #1a2336 70%);
+  background-size: 220% 100%;
+  animation: skeleton-shimmer 1.35s ease-in-out infinite;
+}
+.vault-skeleton-row b, .chat-skeleton-row b { width: 46%; }
+.vault-skeleton-row small, .chat-skeleton-row small { width: 68%; }
+.chat-skeleton-list { padding: 4px 2px; }
+.chat-skeleton-row { min-height: 67px; border: 0; border-radius: 12px; }
+.settings-skeleton-list { display: grid; gap: 14px; }
+.settings-skeleton-card { min-height: 142px; display: grid; align-content: start; gap: 16px; padding: 20px; border: 1px solid var(--line); border-radius: 15px; background: #141c2e; }
+.settings-skeleton-card b { width: 28%; height: 12px; }
+.settings-skeleton-card span:first-of-type { width: 55%; }
+.settings-skeleton-card span:last-of-type { width: 88%; height: 30px; }
+.story-skeleton { min-height: 220px; display: grid; align-content: start; gap: 15px; }
+.story-skeleton > i { height: 126px; border-radius: 11px; background: linear-gradient(100deg, #1a2336 20%, #29334b 45%, #1a2336 70%); background-size: 220% 100%; animation: skeleton-shimmer 1.35s ease-in-out infinite; }
+.story-skeleton > b { width: 56%; }
+.story-skeleton > span { width: 82%; }
+@keyframes skeleton-shimmer { to { background-position: -220% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .message-line, .vault-skeleton-row *, .chat-skeleton-row *, .settings-skeleton-card *, .story-skeleton * { animation: none; }
 }

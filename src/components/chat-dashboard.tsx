@@ -1,5 +1,7 @@
 "use client";
 
+import { App } from "@capacitor/app";
+import { Capacitor, type PluginListenerHandle } from "@capacitor/core";
 import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import React from "react";
 import { useRouter } from "next/navigation";
@@ -15,6 +17,7 @@ import type { Contact, Conversation, Database, Message, Profile, Streak, Story }
 import { ContactSearchDialog } from "@/components/contact-search-dialog";
 import { Avatar } from "@/components/ui/avatar";
 import { compressImage } from "@/lib/compress-image";
+import { isMissingStorageObject } from "@/lib/storage-errors";
 import { VaultShareDialog } from "@/components/vault-share-dialog";
 import { CallControls } from "@/components/call-controls";
 import type { VaultFile } from "@/lib/database.types";
@@ -40,8 +43,10 @@ type ChatView = {
 type MessageView = Message & {
   tempId?: string;
   mediaUrl: string | null;
+  mediaUnavailable?: boolean;
   reactions: Array<{ emoji: string; user_id: string }>;
   read: boolean;
+  delivered?: boolean;
   status?: "sending" | "sent" | "failed";
 };
 
@@ -112,6 +117,29 @@ function isMessage(value: unknown): value is Message {
     && (value.expires_at === null || typeof value.expires_at === "string");
 }
 
+function isMessageReaction(value: unknown): value is { message_id: string; user_id: string; emoji: string } {
+  return typeof value === "object" && value !== null
+    && "message_id" in value && typeof value.message_id === "string"
+    && "user_id" in value && typeof value.user_id === "string"
+    && "emoji" in value && typeof value.emoji === "string";
+}
+
+function isMessageReceipt(value: unknown): value is { message_id: string; user_id: string; delivered_at: string | null; read_at: string | null } {
+  return typeof value === "object" && value !== null
+    && "message_id" in value && typeof value.message_id === "string"
+    && "user_id" in value && typeof value.user_id === "string"
+    && "delivered_at" in value && (value.delivered_at === null || typeof value.delivered_at === "string")
+    && "read_at" in value && (value.read_at === null || typeof value.read_at === "string");
+}
+
+function getErrorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return fallback;
+}
+
 function timeLabel(value: string) {
   const date = new Date(value);
   const now = new Date();
@@ -174,6 +202,7 @@ function upsertMessageList(messages: MessageView[], incoming: MessageView) {
     mediaUrl: incoming.mediaUrl ?? existing.mediaUrl,
     reactions: incoming.reactions.length ? incoming.reactions : existing.reactions,
     read: incoming.read || existing.read,
+    delivered: Boolean(incoming.delivered || existing.delivered),
     status: incoming.status ?? existing.status,
   } : incoming;
   const next = messages.filter((message) =>
@@ -241,6 +270,7 @@ export function ChatDashboard() {
   const activeIdRef = useRef(activeId);
   const mobileChatOpenRef = useRef(mobileChatOpen);
   const messagesCacheRef = useRef(new Map<string, MessageView[]>());
+  const syncInProgressRef = useRef(new Set<string>());
   const pendingSendsRef = useRef(new Set<string>());
   const sendSubmitLockRef = useRef(false);
 
@@ -272,7 +302,7 @@ export function ChatDashboard() {
   }, [stories]);
   const viewingStory = viewingStoryIndex === null ? null : stories[viewingStoryIndex] ?? null;
 
-  const updateConversationPreview = useCallback((message: ChatMessage) => {
+  const updateConversationPreview = useCallback((message: ChatMessage, countUnread = true) => {
     setChats((current) => {
       let foundConversation = false;
       const updated = current.map((chat) => {
@@ -292,7 +322,7 @@ export function ChatDashboard() {
         return {
           ...chat,
           lastMessage: pending ? { ...message, tempId: pending.tempId, status: "sent" as const } : message,
-          unread: !isDuplicate && message.sender_id !== currentUserId && !isVisibleActiveChat
+          unread: countUnread && !isDuplicate && message.sender_id !== currentUserId && !isVisibleActiveChat
             ? chat.unread + 1
             : chat.unread,
         };
@@ -351,6 +381,45 @@ export function ChatDashboard() {
     if (activeIdRef.current === conversationId) setMessages(patchList);
   }, []);
 
+  const hydrateMessageRows = useCallback(async (messageRows: Message[]) => {
+    if (!supabase) return [];
+    const ids = messageRows.map((message) => message.id);
+    const [mediaRows, reactionResult, receiptResult] = await Promise.all([
+      Promise.all(messageRows.map(async (message) => {
+        if (!message.media_path) return [message.id, null, false] as const;
+        const { data, error: signedUrlError } = await supabase.storage.from(message.media_bucket).createSignedUrl(message.media_path, 60 * 15);
+        if (signedUrlError) {
+          if (isMissingStorageObject(signedUrlError)) return [message.id, null, true] as const;
+          throw signedUrlError;
+        }
+        return [message.id, data?.signedUrl ?? null, false] as const;
+      })),
+      ids.length
+        ? supabase.from("message_reactions").select("message_id,user_id,emoji").in("message_id", ids)
+        : Promise.resolve({ data: [], error: null }),
+      ids.length
+        ? supabase.from("message_receipts").select("message_id,user_id,delivered_at,read_at").in("message_id", ids)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+    if (reactionResult.error) throw reactionResult.error;
+    if (receiptResult.error) throw receiptResult.error;
+    const mediaUrls = new Map(mediaRows.map(([id, url]) => [id, url]));
+    const unavailableMedia = new Set(mediaRows.filter(([, , unavailable]) => unavailable).map(([id]) => id));
+    const ownMessageIds = new Set(messageRows.filter((message) => message.sender_id === profile?.id).map((message) => message.id));
+    return messageRows.map((message): MessageView => {
+      const messageReceipts = (receiptResult.data ?? []).filter((receipt) => receipt.message_id === message.id && receipt.user_id !== profile?.id);
+      return {
+        ...message,
+        mediaUrl: mediaUrls.get(message.id) ?? null,
+        mediaUnavailable: unavailableMedia.has(message.id),
+        reactions: (reactionResult.data ?? []).filter((reaction) => reaction.message_id === message.id),
+        read: ownMessageIds.has(message.id) && messageReceipts.some((receipt) => Boolean(receipt.read_at)),
+        delivered: ownMessageIds.has(message.id) && messageReceipts.some((receipt) => Boolean(receipt.delivered_at)),
+        status: "sent",
+      };
+    });
+  }, [profile?.id, supabase]);
+
   const loadMessages = useCallback(async (conversationId: string) => {
     if (!supabase) return;
     const { data: rows, error: messageError } = await supabase
@@ -360,39 +429,25 @@ export function ChatDashboard() {
       .order("created_at", { ascending: false })
       .limit(50);
     if (messageError) throw messageError;
-    const messageRows = (rows ?? []).reverse();
-    const ids = messageRows.map((message) => message.id);
-    const [mediaRows, reactionResult, receiptResult] = await Promise.all([
-      Promise.all(messageRows.map(async (message) => {
-        if (!message.media_path) return [message.id, null] as const;
-        const { data, error: signedUrlError } = await supabase.storage.from(message.media_bucket).createSignedUrl(message.media_path, 60 * 15);
-        if (signedUrlError) throw signedUrlError;
-        return [message.id, data?.signedUrl ?? null] as const;
-      })),
-      ids.length
-        ? supabase.from("message_reactions").select("message_id,user_id,emoji").in("message_id", ids)
-        : Promise.resolve({ data: [], error: null }),
-      ids.length
-        ? supabase.from("message_receipts").select("message_id,user_id,read_at").in("message_id", ids)
-        : Promise.resolve({ data: [], error: null }),
-    ]);
-    if (reactionResult.error) throw reactionResult.error;
-    if (receiptResult.error) throw receiptResult.error;
-    const mediaUrls = new Map(mediaRows);
-    const ownMessageIds = new Set(messageRows.filter((message) => message.sender_id === profile?.id).map((message) => message.id));
-    const loaded: MessageView[] = messageRows.map((message) => ({
-      ...message,
-      mediaUrl: mediaUrls.get(message.id) ?? null,
-      reactions: (reactionResult.data ?? []).filter((reaction) => reaction.message_id === message.id),
-      read: (receiptResult.data ?? []).some((receipt) => receipt.user_id !== profile?.id && ownMessageIds.has(message.id) && Boolean(receipt.read_at)),
-      status: "sent",
-    }));
     const cached = messagesCacheRef.current.get(conversationId) ?? [];
-    let merged = [...loaded];
-    const oldestLoadedAt = loaded[0]?.created_at;
+    const hydratedRows = await hydrateMessageRows((rows ?? []).reverse());
+    const reconciledTempIds = new Set<string>();
+    const hydrated = hydratedRows.map((message) => {
+      const pending = findPendingMessage(cached, message);
+      if (!pending?.tempId) return message;
+      reconciledTempIds.add(pending.tempId);
+      voiceFilesRef.current.delete(pending.tempId);
+      if (message.media_path) uploadedVoicePathsRef.current.delete(message.media_path);
+      return { ...message, tempId: pending.tempId };
+    });
+    const loadedIds = new Set(hydrated.map((message) => message.id));
+    let merged = [...hydrated];
+    const oldestLoadedAt = hydrated[0]?.created_at;
     for (const existing of cached) {
-      if (existing.status === "sending" || existing.status === "failed"
-        || (oldestLoadedAt && existing.created_at >= oldestLoadedAt)) {
+      if ((existing.status === "sending" || existing.status === "failed")
+        && !reconciledTempIds.has(existing.tempId ?? "")) {
+        merged = upsertMessageList(merged, existing);
+      } else if (oldestLoadedAt && existing.created_at >= oldestLoadedAt && !loadedIds.has(existing.id)) {
         merged = upsertMessageList(merged, existing);
       }
     }
@@ -401,13 +456,13 @@ export function ChatDashboard() {
     const synced = sortMessages([...recentMessages, ...pendingMessages]);
     messagesCacheRef.current.set(conversationId, synced);
     if (activeIdRef.current === conversationId) setMessages(synced);
-  }, [profile?.id, supabase]);
+  }, [hydrateMessageRows, supabase]);
 
   const refreshMessages = useCallback(async (conversationId: string) => {
     try {
       await loadMessages(conversationId);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not load messages.");
+      setError(getErrorMessage(caught, "Could not load messages."));
     }
   }, [loadMessages]);
 
@@ -428,6 +483,44 @@ export function ChatDashboard() {
       chat.conversation.id === conversationId ? { ...chat, unread: 0, lastReadAt } : chat,
     ));
   }, [supabase]);
+
+  const syncNewMessages = useCallback(async (conversationId: string) => {
+    if (!supabase || syncInProgressRef.current.has(conversationId)) return;
+    syncInProgressRef.current.add(conversationId);
+    try {
+      const cached = messagesCacheRef.current.get(conversationId) ?? [];
+      const latestCreatedAt = cached
+        .filter((message) => message.status === "sent" && !message.tempId)
+        .reduce<string | null>((latest, message) => (
+          latest === null || message.created_at > latest ? message.created_at : latest
+        ), null);
+      let query = supabase
+        .from("messages")
+        .select("*")
+        .eq("conversation_id", conversationId);
+      if (latestCreatedAt) query = query.gt("created_at", latestCreatedAt);
+      const { data: rows, error: syncError } = await query.order("created_at", { ascending: true }).limit(100);
+      if (syncError) throw syncError;
+      if (!rows?.length) return;
+
+      const hydrated = await hydrateMessageRows(rows);
+      let hasUnreadIncoming = false;
+      for (const message of hydrated) {
+        const current = messagesCacheRef.current.get(conversationId) ?? [];
+        const pending = findPendingMessage(current, message);
+        if (pending?.tempId) voiceFilesRef.current.delete(pending.tempId);
+        const confirmed = pending?.tempId ? { ...message, tempId: pending.tempId } : message;
+        updateConversationPreview(confirmed);
+        upsertMessage(confirmed);
+        if (message.sender_id !== currentUserId) hasUnreadIncoming = true;
+      }
+      if (hasUnreadIncoming && isChatVisible()) void markConversationRead(conversationId);
+    } catch (caught) {
+      setError(getErrorMessage(caught, "Could not sync new messages."));
+    } finally {
+      syncInProgressRef.current.delete(conversationId);
+    }
+  }, [currentUserId, hydrateMessageRows, isChatVisible, markConversationRead, supabase, updateConversationPreview, upsertMessage]);
 
   const loadDashboard = useCallback(async () => {
     if (!supabase) {
@@ -550,8 +643,8 @@ export function ChatDashboard() {
       let signedUrl: string | null = null;
       if (story.media_path) {
         const { data, error: signedUrlError } = await supabase.storage.from("story-media").createSignedUrl(story.media_path, 15 * 60);
-        if (signedUrlError) setError(`Could not load a story image: ${signedUrlError.message}`);
-        else signedUrl = data.signedUrl;
+        if (signedUrlError && !isMissingStorageObject(signedUrlError)) setError(`Could not load a story image: ${signedUrlError.message}`);
+        else signedUrl = data?.signedUrl ?? null;
       }
       return { ...story, person, signedUrl };
     }));
@@ -632,7 +725,7 @@ export function ChatDashboard() {
     const reloadDashboard = () => {
       void loadDashboardRef.current();
     };
-    const applyRealtimeMessage = (row: unknown) => {
+    const applyRealtimeMessage = (row: unknown, countUnread: boolean) => {
       if (!isMessage(row)) {
         setError("Received an invalid realtime message event.");
         return;
@@ -648,16 +741,20 @@ export function ChatDashboard() {
         read: false,
         status: "sent",
       };
+      updateConversationPreview(confirmed, countUnread);
       upsertMessage(confirmed);
-      updateConversationPreview(confirmed);
       if (message.media_path) {
         void supabase.storage.from(message.media_bucket).createSignedUrl(message.media_path, 60 * 15).then(({ data, error: signedError }) => {
           if (signedError) {
-            setError(signedError.message);
+            if (isMissingStorageObject(signedError)) {
+              patchMessage(message.conversation_id, message.id, { mediaUnavailable: true });
+            } else {
+              setError(signedError.message);
+            }
             return;
           }
-          if (data?.signedUrl) patchMessage(message.conversation_id, message.id, (current) => ({ mediaUrl: data.signedUrl }));
-        });
+          if (data?.signedUrl) patchMessage(message.conversation_id, message.id, { mediaUrl: data.signedUrl, mediaUnavailable: false });
+        }).catch((caught: unknown) => setError(getErrorMessage(caught, "Could not load the message attachment.")));
       }
       if (message.sender_id !== currentUserId && activeIdRef.current === message.conversation_id
         && document.visibilityState === "visible"
@@ -666,19 +763,18 @@ export function ChatDashboard() {
       }
     };
     const channel = supabase
-      .channel(`ziza:account:${currentUserId}`)
+      .channel(`ziza:account:${currentUserId}:${crypto.randomUUID()}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "conversations" }, reloadDashboard)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "conversation_members", filter: `user_id=eq.${currentUserId}` }, reloadDashboard)
       .on("postgres_changes", { event: "*", schema: "public", table: "contacts", filter: `user_id=eq.${currentUserId}` }, reloadDashboard)
       .on("postgres_changes", { event: "*", schema: "public", table: "contacts", filter: `contact_id=eq.${currentUserId}` }, reloadDashboard)
       .on("postgres_changes", { event: "*", schema: "public", table: "stories" }, reloadDashboard)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, ({ new: row }) => {
-        applyRealtimeMessage(row);
-      })
-      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "messages" }, ({ new: row }) => {
-        applyRealtimeMessage(row);
-      })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "messages" }, ({ old: row }) => {
+      .on("postgres_changes", { event: "*", schema: "public", table: "messages" }, (payload) => {
+        if (payload.eventType !== "DELETE") {
+          applyRealtimeMessage(payload.new, payload.eventType === "INSERT");
+          return;
+        }
+        const row = payload.old;
         if (!isMessage(row)) {
           setError("Received an invalid realtime message event.");
           return;
@@ -688,6 +784,40 @@ export function ChatDashboard() {
         messagesCacheRef.current.set(row.conversation_id, remaining);
         if (activeIdRef.current === row.conversation_id) setMessages(remaining);
       })
+      .on("postgres_changes", { event: "*", schema: "public", table: "message_reactions" }, (payload) => {
+        const row = payload.eventType === "DELETE" ? payload.old : payload.new;
+        if (!isMessageReaction(row)) {
+          setError("Received an invalid realtime message reaction event.");
+          return;
+        }
+        for (const [conversationId, list] of messagesCacheRef.current) {
+          if (!list.some((message) => message.id === row.message_id)) continue;
+          patchMessage(conversationId, row.message_id, (message) => {
+            const exists = message.reactions.some((reaction) => reaction.user_id === row.user_id && reaction.emoji === row.emoji);
+            if (payload.eventType === "DELETE") {
+              return { reactions: message.reactions.filter((reaction) => reaction.user_id !== row.user_id || reaction.emoji !== row.emoji) };
+            }
+            return exists ? {} : { reactions: [...message.reactions, { user_id: row.user_id, emoji: row.emoji }] };
+          });
+          break;
+        }
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "message_receipts" }, (payload) => {
+        const row = payload.eventType === "DELETE" ? payload.old : payload.new;
+        if (!isMessageReceipt(row)) {
+          setError("Received an invalid realtime message receipt event.");
+          return;
+        }
+        if (row.user_id === currentUserId) return;
+        for (const [conversationId, list] of messagesCacheRef.current) {
+          if (!list.some((message) => message.id === row.message_id && message.sender_id === currentUserId)) continue;
+          patchMessage(conversationId, row.message_id, (message) => ({
+            delivered: Boolean(message.delivered || row.delivered_at),
+            read: Boolean(message.read || row.read_at),
+          }));
+          break;
+        }
+      })
       .subscribe((status) => {
         if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
           recoverRealtime("Live chat updates are unavailable. Check your Supabase Realtime configuration.");
@@ -696,13 +826,14 @@ export function ChatDashboard() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         reloadDashboard();
-        if (activeIdRef.current) void refreshMessages(activeIdRef.current);
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", reloadDashboard);
 
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", reloadDashboard);
       void supabase.removeChannel(channel);
     };
   }, [currentUserId, markConversationRead, patchMessage, realtimeRetry, recoverRealtime, supabase, updateConversationPreview, upsertMessage]);
@@ -716,7 +847,7 @@ export function ChatDashboard() {
     if (isChatVisible()) void markConversationRead(activeId);
 
     const channel = supabase
-      .channel(`ziza:conversation:${activeId}`, { config: { broadcast: { self: false }, presence: { key: currentUserId } } })
+      .channel(`ziza:conversation:${activeId}:${crypto.randomUUID()}`, { config: { broadcast: { self: false }, presence: { key: currentUserId } } })
       .on("broadcast", { event: "typing" }, ({ payload }) => {
         const senderId = typeof payload?.user_id === "string" ? payload.user_id : "";
         if (senderId !== currentUserId) setTyping(Boolean(payload?.is_typing));
@@ -734,25 +865,41 @@ export function ChatDashboard() {
       });
     channelRef.current = channel;
 
-    const handleVisibilityChange = () => {
+    const handleResume = () => {
       if (document.visibilityState !== "visible") return;
       void refreshMessages(activeId);
       if (isChatVisible()) void markConversationRead(activeId);
       scheduleRealtimeReconnect();
     };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
+    document.addEventListener("visibilitychange", handleResume);
+    window.addEventListener("focus", handleResume);
 
-    const backgroundFetchInterval = backgroundFetchRef.current;
-    if (backgroundFetchInterval === null) {
-      backgroundFetchRef.current = window.setInterval(() => {
-        if (document.visibilityState !== "visible") return;
-        if (!activeIdRef.current) return;
-        void refreshMessages(activeIdRef.current);
-      }, 3000);
+    let disposed = false;
+    let appStateListener: PluginListenerHandle | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void App.addListener("appStateChange", ({ isActive }) => {
+        if (!isActive) return;
+        void refreshMessages(activeId);
+        if (isChatVisible()) void markConversationRead(activeId);
+        scheduleRealtimeReconnect();
+      }).then((listener) => {
+        if (disposed) void listener.remove();
+        else appStateListener = listener;
+      }).catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : "Could not register the app resume listener.");
+      });
     }
 
+    backgroundFetchRef.current = window.setInterval(() => {
+        if (document.visibilityState !== "visible") return;
+        void syncNewMessages(activeId);
+    }, 2500);
+
     return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      disposed = true;
+      document.removeEventListener("visibilitychange", handleResume);
+      window.removeEventListener("focus", handleResume);
+      if (appStateListener) void appStateListener.remove();
       if (backgroundFetchRef.current) {
         window.clearInterval(backgroundFetchRef.current);
         backgroundFetchRef.current = null;
@@ -763,7 +910,7 @@ export function ChatDashboard() {
       setTyping(false);
       setOnline(false);
     };
-  }, [activeId, activePersonId, activePersonHidden, currentUserHidesOnline, currentUserId, isChatVisible, markConversationRead, realtimeRetry, recoverRealtime, refreshMessages, scheduleRealtimeReconnect, supabase]);
+  }, [activeId, activePersonId, activePersonHidden, currentUserHidesOnline, currentUserId, isChatVisible, markConversationRead, realtimeRetry, recoverRealtime, refreshMessages, scheduleRealtimeReconnect, supabase, syncNewMessages]);
 
   useEffect(() => {
     feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: "smooth" });
@@ -914,7 +1061,7 @@ export function ChatDashboard() {
     window.setTimeout(() => {
       sendSubmitLockRef.current = false;
     }, 0);
-    const body = draft.trim();
+    const body = draft;
     const replyToId = reply?.id ?? null;
     const tempId = crypto.randomUUID();
     const optimistic: MessageView = {
@@ -1220,7 +1367,7 @@ export function ChatDashboard() {
 
   async function saveEdit(messageId: string) {
     if (!supabase || !editDraft.trim()) return;
-    const body = editDraft.trim();
+    const body = editDraft;
     const { error: editError } = await supabase.from("messages").update({ body }).eq("id", messageId);
     if (editError) setError(editError.message);
     else {
@@ -1378,7 +1525,7 @@ export function ChatDashboard() {
           {listMode === "chats" ? (
             <>
               <div className="list-label">YOUR CONVERSATIONS</div>
-              {loading ? <div className="loading-screen"><span><span className="button-spinner" /> Loading your chats</span></div> : filteredChats.length ? filteredChats.map((chat) => {
+              {loading ? <div className="chat-skeleton-list" aria-label="Loading conversations">{Array.from({ length: 5 }, (_, index) => <div className="chat-skeleton-row" key={index}><i /><span><b /><small /></span></div>)}</div> : filteredChats.length ? filteredChats.map((chat) => {
                 const streak = streakState(chat.streak);
                 return (
                   <button className={`chat-row ${activeId === chat.conversation.id ? "active" : ""}`} key={chat.conversation.id} onClick={() => { selectConversation(chat.conversation.id); mobileChatOpenRef.current = true; setMobileChatOpen(true); }}>
@@ -1481,12 +1628,13 @@ export function ChatDashboard() {
                             <div className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}>
                               {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
                               {message.deleted_at ? <p className="message-body">This message was deleted</p>
+                                : message.mediaUnavailable ? <div className="message-placeholder">Media is no longer available</div>
                                 : message.type === "call" ? <p className="message-body">{message.body ?? "Call"}</p>
                                   : message.type === "image" ? (
                                     <div className="message-media-wrapper">
                                       {message.mediaUrl ? (
                                         <a href={message.mediaUrl} target="_blank" rel="noreferrer" download={message.body ?? "image"}>
-                                          <img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" onError={(event) => { event.currentTarget.style.display = "none"; }} />
+                                          <img className="message-image" src={message.mediaUrl} alt={message.body ?? "Shared image"} loading="lazy" decoding="async" onError={() => patchMessage(message.conversation_id, message.id, { mediaUrl: null, mediaUnavailable: true })} />
                                         </a>
                                       ) : localPreviews.get(message.tempId ?? message.id) ? (
                                         <div className="message-image-preview">
@@ -1501,7 +1649,7 @@ export function ChatDashboard() {
                                   ) : message.type === "video" ? (
                                     <div className="message-media-wrapper">
                                       {message.mediaUrl ? (
-                                        <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" onError={(event) => { event.currentTarget.style.display = "none"; }} /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
+                                        <div><video className="message-video" src={message.mediaUrl} controls playsInline preload="metadata" onError={() => patchMessage(message.conversation_id, message.id, { mediaUrl: null, mediaUnavailable: true })} /><a className="message-file" href={message.mediaUrl} download={message.body ?? "video"}><ArrowDown size={13} /> {message.body ?? "Download video"}</a></div>
                                       ) : localPreviews.get(message.tempId ?? message.id) ? (
                                         <div className="message-image-preview"><video className="message-video" src={localPreviews.get(message.tempId ?? message.id)!} controls playsInline preload="metadata" /><span>Uploading…</span></div>
                                       ) : (
@@ -1526,7 +1674,7 @@ export function ChatDashboard() {
                                       ) : (
                                         <p className="message-body">{message.body}</p>
                                       )}
-                              <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className="message-ticks">{message.read ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
+                              <div className="message-meta">{message.edited_at && !message.deleted_at && <span className="edited-label">edited</span>}{isOwn && message.status === "sending" && <span>Sending…</span>}<time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>{isOwn && message.status !== "failed" && <span className={`message-ticks ${message.read ? "read" : message.delivered ? "delivered" : ""}`}>{message.read || message.delivered ? <CheckCheck size={12} /> : <Check size={12} />}</span>}</div>
                             </div>
                             {isOwn && message.status === "failed" && <button className="message-retry" type="button" onClick={() => retryMessage(message)}>Failed to send · Retry</button>}
                             {message.reactions.length > 0 && <div className="reaction-row">{Array.from(new Set(message.reactions.map((reaction) => reaction.emoji))).map((emoji) => <button className="reaction-chip" key={emoji} onClick={() => void toggleReaction(message, emoji)}>{emoji} {message.reactions.filter((reaction) => reaction.emoji === emoji).length}</button>)}</div>}
@@ -1619,6 +1767,7 @@ function VoiceNotePlayer({ src, duration, onError }: { src: string; duration: nu
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [actualDuration, setActualDuration] = useState(duration);
+  const [unavailable, setUnavailable] = useState(false);
 
   async function togglePlayback() {
     const audio = audioRef.current;
@@ -1636,6 +1785,8 @@ function VoiceNotePlayer({ src, duration, onError }: { src: string; duration: nu
     }
   }
 
+  if (unavailable) return <div className="message-placeholder">Voice note is no longer available</div>;
+
   return (
     <div className="voice-player">
       <audio
@@ -1647,13 +1798,20 @@ function VoiceNotePlayer({ src, duration, onError }: { src: string; duration: nu
           if (Number.isFinite(event.currentTarget.duration)) setActualDuration(event.currentTarget.duration);
         }}
         onEnded={() => { setPlaying(false); setCurrentTime(0); }}
-        onError={() => onError("Could not load this voice note.")}
+        onError={() => { setUnavailable(true); setPlaying(false); }}
       />
       <button className="voice-play-button" type="button" aria-label={playing ? "Pause voice note" : "Play voice note"} onClick={() => void togglePlayback()}>
         {playing ? <Pause size={15} /> : <Play size={15} />}
       </button>
       <div className="voice-player-track">
+        <div className="voice-waveform" aria-hidden="true">
+          {Array.from({ length: 24 }, (_, index) => {
+            const height = 5 + Math.round((Math.sin(index * 2.17) + 1) * 7);
+            return <span key={index} className={index / 24 <= currentTime / Math.max(actualDuration, 1) ? "played" : ""} style={{ height }} />;
+          })}
+        </div>
         <input
+          className="voice-progress"
           aria-label="Voice note position"
           type="range"
           min={0}
@@ -1686,6 +1844,12 @@ function StoryViewer({
   onClose: () => void;
   onNavigate: (direction: -1 | 1) => void;
 }) {
+  const [imageUnavailable, setImageUnavailable] = useState(false);
+
+  useEffect(() => {
+    setImageUnavailable(false);
+  }, [story.id]);
+
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -1714,7 +1878,7 @@ function StoryViewer({
           <button type="button" className="icon-button" aria-label="Close story" onClick={onClose}><X size={18} /></button>
         </div>
         <div className="story-viewer-content">
-          {story.signedUrl ? <img src={story.signedUrl} alt={`Story from ${story.person.display_name}`} /> : <p>{story.content}</p>}
+          {story.signedUrl && !imageUnavailable ? <img src={story.signedUrl} alt={`Story from ${story.person.display_name}`} onError={() => setImageUnavailable(true)} /> : story.media_path ? <div className="story-media-fallback">This story photo is no longer available.</div> : <p>{story.content}</p>}
           {story.signedUrl && story.content && <div className="story-viewer-caption">{story.content}</div>}
         </div>
         <button type="button" className="story-nav-hit left" aria-label="Previous story" onClick={() => onNavigate(-1)}><ChevronLeft size={22} /></button>

@@ -2,19 +2,27 @@
 
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowDown, ArrowLeft, Eye, File, Folder as FolderIcon, LoaderCircle, Pencil, Plus, Trash2, Upload, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Eye, File, Folder as FolderIcon, Pencil, Plus, Trash2, Upload, X } from "lucide-react";
 import { SubpageNav } from "@/components/subpage-nav";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { isMissingStorageObject } from "@/lib/storage-errors";
 import type { Folder, VaultFile } from "@/lib/database.types";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024;
 
-function validateName(value: string) {
-  const name = value.trim();
-  if (!name) return "Name cannot be empty.";
-  if (name.includes("/")) return "Names cannot contain a forward slash.";
-  if (name.length > 255) return "Names must be 255 characters or fewer.";
+function validateName(value: string, maxLength = 1024) {
+  if (!value.trim()) return "Name cannot be empty.";
+  if (value.includes("/")) return "Names cannot contain a forward slash.";
+  if (value.length > maxLength) return `Names must be ${maxLength} characters or fewer.`;
   return null;
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return fallback;
 }
 
 function formatBytes(bytes: number) {
@@ -32,6 +40,7 @@ export default function VaultPage() {
   const router = useRouter();
   const supabase = getSupabaseBrowserClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastUploadTimestampRef = useRef(0);
   const [userId, setUserId] = useState("");
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<VaultFile[]>([]);
@@ -42,7 +51,8 @@ export default function VaultPage() {
   const [error, setError] = useState("");
   const [renameTarget, setRenameTarget] = useState<{ id: string; kind: "folder" | "file"; name: string } | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [preview, setPreview] = useState<{ file: VaultFile; url: string } | null>(null);
+  const [preview, setPreview] = useState<{ file: VaultFile; url: string | null } | null>(null);
+  const [unavailableFileIds, setUnavailableFileIds] = useState<Set<string>>(new Set());
   const currentFolder = folderStack[folderStack.length - 1] ?? null;
 
   const loadEntries = useCallback(async (ownerId: string, folderId: string | null) => {
@@ -78,7 +88,7 @@ export default function VaultPage() {
       if (active) setLoading(false);
     }).catch((caught: unknown) => {
       if (!active) return;
-      setError(caught instanceof Error ? caught.message : "Could not load your vault.");
+      setError(errorMessage(caught, "Could not load your vault."));
       setLoading(false);
     });
     return () => { active = false; };
@@ -95,7 +105,7 @@ export default function VaultPage() {
     try {
       await loadEntries(userId, currentFolder?.id ?? null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not refresh the vault.");
+      setError(errorMessage(caught, "Could not refresh the vault."));
     }
   }
 
@@ -103,7 +113,7 @@ export default function VaultPage() {
     if (!supabase || !userId) return;
     const value = window.prompt("Folder name");
     if (value === null) return;
-    const nameError = validateName(value);
+    const nameError = validateName(value, 255);
     if (nameError) {
       setError(nameError);
       return;
@@ -113,7 +123,7 @@ export default function VaultPage() {
     const { error: insertError } = await supabase.from("folders").insert({
       owner_id: userId,
       parent_id: currentFolder?.id ?? null,
-      name: value.trim(),
+      name: value,
     });
     if (insertError) setError(insertError.message);
     else await refresh();
@@ -131,8 +141,10 @@ export default function VaultPage() {
         setError(`${file.name}: files must be 1 GB or smaller.`);
         continue;
       }
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_") || "file";
-      const storagePath = `${userId}/${Date.now()}_${crypto.randomUUID()}_${safeName}`;
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-180) || "file";
+      const uploadTimestamp = Math.max(Date.now(), lastUploadTimestampRef.current + 1);
+      lastUploadTimestampRef.current = uploadTimestamp;
+      const storagePath = `${userId}/${uploadTimestamp}_${safeName}`;
       const { error: uploadError } = await supabase.storage.from("vault").upload(storagePath, file, {
         contentType: file.type || "application/octet-stream",
         upsert: false,
@@ -165,6 +177,10 @@ export default function VaultPage() {
     setError("");
     const { data, error: urlError } = await supabase.storage.from("vault").createSignedUrl(file.storage_path, 60, { download: file.name });
     if (urlError) {
+      if (isMissingStorageObject(urlError)) {
+        setUnavailableFileIds((current) => new Set(current).add(file.id));
+        return;
+      }
       setError(urlError.message);
       return;
     }
@@ -180,6 +196,11 @@ export default function VaultPage() {
     setError("");
     const { data, error: urlError } = await supabase.storage.from("vault").createSignedUrl(file.storage_path, 15 * 60);
     if (urlError) {
+      if (isMissingStorageObject(urlError)) {
+        setUnavailableFileIds((current) => new Set(current).add(file.id));
+        setPreview({ file, url: null });
+        return;
+      }
       setError(urlError.message);
       return;
     }
@@ -193,7 +214,7 @@ export default function VaultPage() {
 
   async function renameEntry() {
     if (!supabase || !userId || !renameTarget) return;
-    const nameError = validateName(renameValue);
+    const nameError = validateName(renameValue, renameTarget.kind === "folder" ? 255 : 1024);
     if (nameError) {
       setError(nameError);
       return;
@@ -201,8 +222,8 @@ export default function VaultPage() {
     setBusy(true);
     setError("");
     const result = renameTarget.kind === "folder"
-      ? await supabase.from("folders").update({ name: renameValue.trim() }).eq("id", renameTarget.id).eq("owner_id", userId)
-      : await supabase.from("files").update({ name: renameValue.trim() }).eq("id", renameTarget.id).eq("owner_id", userId);
+      ? await supabase.from("folders").update({ name: renameValue }).eq("id", renameTarget.id).eq("owner_id", userId)
+      : await supabase.from("files").update({ name: renameValue }).eq("id", renameTarget.id).eq("owner_id", userId);
     if (result.error) setError(result.error.message);
     else {
       setRenameTarget(null);
@@ -233,7 +254,7 @@ export default function VaultPage() {
       return;
     }
     const { error: storageError } = await supabase.storage.from("vault").remove([file.storage_path]);
-    if (storageError) setError(`File record deleted, but its storage object could not be removed: ${storageError.message}`);
+    if (storageError && !isMissingStorageObject(storageError)) setError(`File record deleted, but its storage object could not be removed: ${storageError.message}`);
     await refresh();
     setBusy(false);
   }
@@ -263,7 +284,7 @@ export default function VaultPage() {
         <input className="vault-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search names in this folder" aria-label="Search files and folders" />
         {error && <div className="inline-error" role="alert">{error}</div>}
         <div className="vault-list">
-          {loading ? <div className="settings-card"><LoaderCircle size={16} className="spin-icon" /> Loading vault…</div> : null}
+          {loading ? <div className="vault-skeleton-list" aria-label="Loading vault items">{Array.from({ length: 5 }, (_, index) => <div className="vault-skeleton-row" key={index}><i /><span><b /><small /></span></div>)}</div> : null}
           {!loading && visibleFolders.map((folder) => (
             <div className="vault-row" key={folder.id}>
               <button className="vault-entry" type="button" onClick={() => { setFolderStack((stack) => [...stack, folder]); void loadEntries(userId, folder.id); }}>
@@ -278,7 +299,7 @@ export default function VaultPage() {
           {!loading && visibleFiles.map((file) => (
             <div className="vault-row" key={file.id}>
               <div className="vault-entry">
-                <File size={18} /><span>{file.name}<small>{formatBytes(file.file_size)} · {file.content_type || "File"}</small></span>
+                <File size={18} /><span>{file.name}<small>{formatBytes(file.file_size)} · {file.content_type || "File"}{unavailableFileIds.has(file.id) ? <em className="media-unavailable-label"> · Media unavailable</em> : null}</small></span>
               </div>
               <div className="vault-row-actions">
                 {(file.content_type.startsWith("image/") || file.content_type.startsWith("video/")) && <button className="icon-button" type="button" title={`Preview ${file.name}`} onClick={() => void previewFile(file)}><Eye size={14} /></button>}
@@ -306,7 +327,10 @@ export default function VaultPage() {
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreview(null); }}>
           <section className="vault-preview" role="dialog" aria-modal="true" aria-label={`Preview ${preview.file.name}`}>
             <header><strong>{preview.file.name}</strong><div><button className="secondary-button" type="button" onClick={() => void downloadFile(preview.file)}><ArrowDown size={14} /> Download</button><button className="icon-button" type="button" aria-label="Close preview" onClick={() => setPreview(null)}><X size={15} /></button></div></header>
-            {preview.file.content_type.startsWith("image/") ? <img src={preview.url} alt={preview.file.name} /> : <video src={preview.url} controls playsInline autoPlay />}
+            {preview.url ? preview.file.content_type.startsWith("image/")
+              ? <img src={preview.url} alt={preview.file.name} onError={() => { setUnavailableFileIds((current) => new Set(current).add(preview.file.id)); setPreview((current) => current ? { ...current, url: null } : null); }} />
+              : <video src={preview.url} controls playsInline autoPlay onError={() => { setUnavailableFileIds((current) => new Set(current).add(preview.file.id)); setPreview((current) => current ? { ...current, url: null } : null); }} />
+              : <div className="media-fallback"><File size={24} /><strong>This file is no longer available.</strong><span>The file record is still in your vault.</span></div>}
           </section>
         </div>
       )}

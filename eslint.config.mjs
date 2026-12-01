@@ -8,5 +8,5 @@ export default defineConfig([
       "react-hooks/set-state-in-effect": "off",
     },
   },
-  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),
+  globalIgnores([".next/**", "out/**", "build/**", "android/app/build/**", "android/app/src/main/assets/public/**", "next-env.d.ts"]),
 ]);
