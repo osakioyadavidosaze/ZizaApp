@@ -1,6 +1,7 @@
 export type IncomingCallHandoff = {
   conversationId: string;
   callId: string;
+  signalId: string;
   callerId: string;
   callerName: string;
   mode: "audio" | "video";

@@ -88,6 +88,22 @@ export interface Message {
   expires_at: string | null;
 }
 
+export interface CallSignal {
+  id: string;
+  call_id: string;
+  conversation_id: string;
+  caller_id: string;
+  callee_id: string;
+  call_type: "audio" | "video";
+  status: "ringing" | "accepted" | "ended";
+  offer: Json;
+  answer: Json | null;
+  caller_candidates: Json[];
+  callee_candidates: Json[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Streak {
   conversation_id: string;
   user_a: string;
@@ -134,6 +150,11 @@ export interface Database {
       conversations: Table<Conversation>;
       conversation_members: Table<ConversationMember>;
       messages: Table<Message, Pick<Message, "conversation_id" | "sender_id"> & Partial<Pick<Message, "reply_to_id" | "type" | "body" | "media_path" | "media_bucket" | "vault_file_id" | "duration_seconds">>>;
+      call_signals: Table<
+        CallSignal,
+        Pick<CallSignal, "call_id" | "conversation_id" | "caller_id" | "callee_id" | "call_type" | "offer">
+          & Partial<Pick<CallSignal, "status">>
+      >;
       message_reactions: Table<{ message_id: string; user_id: string; emoji: string; created_at: string }, Pick<{ message_id: string; user_id: string; emoji: string }, "message_id" | "user_id" | "emoji">>;
       message_receipts: Table<{ message_id: string; user_id: string; delivered_at: string | null; read_at: string | null }>;
       streaks: Table<Streak>;
@@ -168,6 +189,15 @@ export interface Database {
       block_user: { Args: { p_user_id: string }; Returns: undefined };
       unblock_user: { Args: { p_user_id: string }; Returns: undefined };
       get_vault_usage: { Args: Record<string, never>; Returns: number };
+      append_call_candidate: {
+        Args: { p_signal_id: string; p_candidate: Json; p_candidate_side: "caller" | "callee" };
+        Returns: boolean;
+      };
+      respond_to_call_signal: {
+        Args: { p_signal_id: string; p_status: "accepted" | "ended"; p_answer?: Json | null };
+        Returns: boolean;
+      };
+      end_call_signal: { Args: { p_signal_id: string }; Returns: boolean };
     };
     Enums: {
       contact_status: Contact["status"];
