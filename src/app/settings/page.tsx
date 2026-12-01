@@ -20,6 +20,7 @@ import {
   showZizaNotification,
 } from "@/lib/notifications";
 import { setNativeAppIcon, type ZizaIcon } from "@/lib/native-app-icon";
+import { applyColorScheme } from "@/lib/theme";
 
 type BlockedProfile = { id: string; display_name: string; username: string; avatar_url: string | null };
 
@@ -54,10 +55,9 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const storedTheme = localStorage.getItem("ziza-theme");
-    if (storedTheme === "light") {
-      setTheme("light");
-      document.body.classList.add("light-theme");
-    }
+    const initialTheme = storedTheme === "light" ? "light" : "dark";
+    setTheme(initialTheme);
+    applyColorScheme(initialTheme, false);
     const syncNotifications = () => setNotificationsEnabled(localStorage.getItem(NOTIFICATIONS_ENABLED_KEY) === "true");
     const handleNotificationError = (event: Event) => {
       const message = (event as CustomEvent<string>).detail;
@@ -155,8 +155,7 @@ export default function SettingsPage() {
 
   function changeTheme(value: "dark" | "light") {
     setTheme(value);
-    document.body.classList.toggle("light-theme", value === "light");
-    localStorage.setItem("ziza-theme", value);
+    applyColorScheme(value);
   }
 
   async function toggleNotifications() {

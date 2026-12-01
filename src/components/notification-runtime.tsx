@@ -1,11 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { Phone, PhoneOff, Video } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
 import { LocalNotifications } from "@capacitor/local-notifications";
 import { PushNotifications } from "@capacitor/push-notifications";
 import type { Message } from "@/lib/database.types";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { formatZizaNumber } from "@/lib/auth";
+import { Avatar } from "@/components/ui/avatar";
+import { setIncomingCallHandoff } from "@/lib/call-handoff";
+import { publishUnreadConversationCount } from "@/lib/unread-count";
+import { applyColorScheme } from "@/lib/theme";
 import {
   LIVE_MESSAGE_NOTIFICATION_ERROR,
   NOTIFICATION_REALTIME_RECOVERED_EVENT,
@@ -15,6 +22,17 @@ import {
   showZizaNotification,
 } from "@/lib/notifications";
 import { setNativeAppIcon } from "@/lib/native-app-icon";
+
+type IncomingCall = {
+  conversation_id: string;
+  call_id: string;
+  from_user_id: string;
+  from_name: string;
+  from_ziza_number: string | null;
+  from_avatar_url: string | null;
+  to_user_id: string;
+  mode: "audio" | "video";
+};
 
 function isIncomingMessage(value: unknown): value is Message {
   if (typeof value !== "object" || value === null) return false;
@@ -46,10 +64,62 @@ function isIncomingCall(value: unknown, userId: string, conversationId: string):
     && (signal.from_name === undefined || typeof signal.from_name === "string");
 }
 
+async function sendCallResponse(
+  supabase: NonNullable<ReturnType<typeof getSupabaseBrowserClient>>,
+  call: IncomingCall,
+  userId: string,
+) {
+  const channel = supabase.channel(`ziza:call:${call.conversation_id}`, {
+    config: { broadcast: { self: false } },
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => reject(new Error("Call signaling timed out.")), 5000);
+      channel.subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          window.clearTimeout(timeout);
+          resolve();
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          window.clearTimeout(timeout);
+          reject(new Error("Call signaling is unavailable."));
+        }
+      });
+    });
+    const result = await channel.send({
+      type: "broadcast",
+      event: "signal",
+      payload: {
+        kind: "decline",
+        call_id: call.call_id,
+        from_user_id: userId,
+        to_user_id: call.from_user_id,
+      },
+    });
+    if (result !== "ok") throw new Error("The call response could not be delivered.");
+  } finally {
+    await supabase.removeChannel(channel);
+  }
+}
+
 export function NotificationRuntime() {
+  const router = useRouter();
   const supabase = getSupabaseBrowserClient();
   const [userId, setUserId] = useState("");
   const [enabled, setEnabled] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
+  const [acceptingCall, setAcceptingCall] = useState(false);
+  const [incomingCallError, setIncomingCallError] = useState("");
+  const incomingCallRef = useRef<IncomingCall | null>(null);
+  const ringtoneContextRef = useRef<AudioContext | null>(null);
+
+  useLayoutEffect(() => {
+    const syncTheme = () => {
+      applyColorScheme(window.localStorage.getItem("ziza-theme") === "light" ? "light" : "dark", false);
+    };
+    syncTheme();
+    window.addEventListener("storage", syncTheme);
+    return () => window.removeEventListener("storage", syncTheme);
+  }, []);
 
   useEffect(() => {
     const syncEnabled = () => setEnabled(notificationsAreEnabled());
@@ -84,14 +154,106 @@ export function NotificationRuntime() {
   }, [supabase]);
 
   useEffect(() => {
-    if (!supabase || !userId || !enabled) return;
+    if (!supabase || !userId) return;
     let active = true;
     const conversations = new Set<string>();
     let messageChannel: ReturnType<typeof supabase.channel> | null = null;
     let messageRetryTimer: number | null = null;
+    let unreadRefreshTimer: number | null = null;
     let messageRetryCount = 0;
     let messageErrorReported = false;
     const callChannels = new Map<string, ReturnType<typeof supabase.channel>>();
+    let addCallChannel: (conversationId: string) => void = () => {};
+    let refreshUnreadCount: () => Promise<void> = async () => {};
+    publishUnreadConversationCount(0);
+
+    refreshUnreadCount = async () => {
+      const { data: memberships, error: membershipsError } = await supabase
+        .from("conversation_members")
+        .select("conversation_id,last_read_at")
+        .eq("user_id", userId);
+      if (membershipsError) throw membershipsError;
+      if (!active) return;
+      const readAtByConversation = new Map<string, string>();
+      for (const membership of memberships ?? []) {
+        conversations.add(membership.conversation_id);
+        addCallChannel(membership.conversation_id);
+        if (membership.last_read_at) readAtByConversation.set(membership.conversation_id, membership.last_read_at);
+      }
+      if (!readAtByConversation.size) {
+        publishUnreadConversationCount(0);
+        return;
+      }
+      const oldestReadAt = [...readAtByConversation.values()].sort()[0];
+      let offset = 0;
+      const unreadConversations = new Set<string>();
+      while (active) {
+        const { data: rows, error: messageError } = await supabase
+          .from("messages")
+          .select("conversation_id,sender_id,created_at")
+          .in("conversation_id", [...readAtByConversation.keys()])
+          .neq("sender_id", userId)
+          .gt("created_at", oldestReadAt)
+          .order("created_at", { ascending: false })
+          .range(offset, offset + 999);
+        if (messageError) throw messageError;
+        for (const row of rows ?? []) {
+          const lastReadAt = readAtByConversation.get(row.conversation_id);
+          if (lastReadAt && row.created_at > lastReadAt) unreadConversations.add(row.conversation_id);
+        }
+        if (!rows || rows.length < 1000) break;
+        offset += 1000;
+      }
+      if (active) publishUnreadConversationCount(unreadConversations.size);
+    };
+
+    const scheduleUnreadRefresh = () => {
+      if (unreadRefreshTimer !== null) window.clearTimeout(unreadRefreshTimer);
+      unreadRefreshTimer = window.setTimeout(() => {
+        unreadRefreshTimer = null;
+        void refreshUnreadCount().catch(reportNotificationError);
+      }, 250);
+    };
+    const handleAppResume = () => {
+      if (document.visibilityState === "visible") scheduleUnreadRefresh();
+    };
+    document.addEventListener("visibilitychange", handleAppResume);
+    window.addEventListener("focus", handleAppResume);
+
+    const showIncomingCall = async (value: unknown, conversationId: string) => {
+      if (!isIncomingCall(value, userId, conversationId) || !conversations.has(conversationId)) return;
+      const caller = await supabase
+        .from("profiles")
+        .select("display_name,ziza_number,avatar_url")
+        .eq("id", value.from_user_id)
+        .maybeSingle();
+      if (caller.error) {
+        console.error("Could not load the incoming caller profile.", caller.error);
+      }
+      if (!active) return;
+      const incoming: IncomingCall = {
+        ...value,
+        from_name: caller.data?.display_name || value.from_name || "A conversation member",
+        from_ziza_number: caller.data?.ziza_number ?? null,
+        from_avatar_url: caller.data?.avatar_url ?? null,
+      };
+      if (!incomingCallRef.current) {
+        incomingCallRef.current = incoming;
+        setIncomingCallError("");
+        setAcceptingCall(false);
+        setIncomingCall(incoming);
+      }
+      if (notificationsAreEnabled()
+        && !(document.visibilityState === "visible" && document.hasFocus())
+        && !(Capacitor.getPlatform() === "android" && window.localStorage.getItem(PUSH_TOKEN_KEY))) {
+        void showZizaNotification({
+          id: `call:${incoming.call_id}`,
+          title: `Incoming Ziza ${incoming.mode} call`,
+          body: `${incoming.from_name} is calling you.`,
+          route: "/chat/",
+        }).catch(reportNotificationError);
+      }
+    };
 
     let subscribeToMessageChannel: () => void = () => {};
     const scheduleMessageRetry = () => {
@@ -117,22 +279,12 @@ export function NotificationRuntime() {
       }, delay);
     };
 
-    const addCallChannel = (conversationId: string) => {
+    addCallChannel = (conversationId: string) => {
       if (callChannels.has(conversationId)) return;
       const callChannel = supabase
         .channel(`ziza:call-notifications:${conversationId}`, { config: { broadcast: { self: false } } })
         .on("broadcast", { event: "invite" }, ({ payload }) => {
-          if (!notificationsAreEnabled()
-            || !isIncomingCall(payload, userId, conversationId)
-            || !conversations.has(conversationId)
-            || (document.visibilityState === "visible" && document.hasFocus())) return;
-          if (Capacitor.getPlatform() === "android" && window.localStorage.getItem(PUSH_TOKEN_KEY)) return;
-          void showZizaNotification({
-            id: `call:${payload.call_id}`,
-            title: "Incoming Ziza call",
-            body: `${payload.from_name || "A conversation member"} is calling you.`,
-            route: "/chat/",
-          }).catch(reportNotificationError);
+          void showIncomingCall(payload, conversationId).catch(reportNotificationError);
         })
         .subscribe();
       callChannels.set(conversationId, callChannel);
@@ -148,25 +300,54 @@ export function NotificationRuntime() {
             if (active && typeof row.conversation_id === "string") {
               conversations.add(row.conversation_id);
               addCallChannel(row.conversation_id);
+              scheduleUnreadRefresh();
             }
           })
+          .on("postgres_changes", { event: "UPDATE", schema: "public", table: "conversation_members", filter: `user_id=eq.${userId}` }, scheduleUnreadRefresh)
           .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, (payload) => {
-            if (!notificationsAreEnabled()) return;
             const row = payload.new;
             if (!isIncomingMessage(row) || row.sender_id === userId || !conversations.has(row.conversation_id)) return;
-            if (document.visibilityState === "visible" && document.hasFocus()) return;
-            if (Capacitor.getPlatform() === "android" && window.localStorage.getItem(PUSH_TOKEN_KEY)) return;
-            const body = row.deleted_at ? "A message was deleted"
-              : row.body?.trim() || (row.type === "voice" ? "Voice message"
-                : row.type === "image" ? "Photo"
-                  : row.type === "video" ? "Video"
-                    : row.type === "call" ? "Call update" : "Attachment");
-            void showZizaNotification({
-              id: `message:${row.id}`,
-              title: "New message",
-              body,
-              route: "/chat/",
-            }).catch(reportNotificationError);
+            const activeConversationId = document.documentElement.dataset.zizaActiveConversation;
+            const conversationIsOpen = activeConversationId === row.conversation_id;
+            if (!conversationIsOpen) {
+              const body = row.deleted_at ? "A message was deleted"
+                : row.body?.trim() || (row.type === "voice" ? "Voice message"
+                  : row.type === "image" ? "Photo"
+                    : row.type === "video" ? "Video"
+                      : row.type === "call" ? "Call update" : "Attachment");
+              if (document.visibilityState === "visible" && document.hasFocus()) {
+                window.dispatchEvent(new CustomEvent("ziza-toast", { detail: "You have a new message." }));
+                if (notificationsAreEnabled()) {
+                  try {
+                    const audioContext = new AudioContext();
+                    const oscillator = audioContext.createOscillator();
+                    const gain = audioContext.createGain();
+                    oscillator.frequency.value = 660;
+                    gain.gain.setValueAtTime(0.0001, audioContext.currentTime);
+                    gain.gain.exponentialRampToValueAtTime(0.06, audioContext.currentTime + 0.02);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, audioContext.currentTime + 0.16);
+                    oscillator.connect(gain);
+                    gain.connect(audioContext.destination);
+                    oscillator.start();
+                    oscillator.stop(audioContext.currentTime + 0.17);
+                    oscillator.onended = () => { void audioContext.close(); };
+                  } catch (error) {
+                    console.warn("Could not play the message notification sound.", error);
+                  }
+                }
+              }
+              if (notificationsAreEnabled()
+                && !(document.visibilityState === "visible" && document.hasFocus())
+                && !(Capacitor.getPlatform() === "android" && window.localStorage.getItem(PUSH_TOKEN_KEY))) {
+                void showZizaNotification({
+                  id: `message:${row.id}`,
+                  title: "New message",
+                  body,
+                  route: "/chat/",
+                }).catch(reportNotificationError);
+              }
+            }
+            scheduleUnreadRefresh();
           });
         messageChannel = channel;
         channel.subscribe((status) => {
@@ -183,6 +364,7 @@ export function NotificationRuntime() {
                 detail: LIVE_MESSAGE_NOTIFICATION_ERROR,
               }));
             }
+            scheduleUnreadRefresh();
           } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
             scheduleMessageRetry();
           }
@@ -202,6 +384,7 @@ export function NotificationRuntime() {
           conversations.add(membership.conversation_id);
           addCallChannel(membership.conversation_id);
         }
+        await refreshUnreadCount();
         subscribeToMessageChannel();
       } catch (error) {
         reportNotificationError(error);
@@ -210,11 +393,33 @@ export function NotificationRuntime() {
 
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", handleAppResume);
+      window.removeEventListener("focus", handleAppResume);
       if (messageRetryTimer !== null) window.clearTimeout(messageRetryTimer);
+      if (unreadRefreshTimer !== null) window.clearTimeout(unreadRefreshTimer);
       if (messageChannel) void supabase.removeChannel(messageChannel);
       for (const channel of callChannels.values()) void supabase.removeChannel(channel);
     };
-  }, [enabled, supabase, userId]);
+  }, [supabase, userId]);
+
+  useEffect(() => {
+    if (!supabase || !incomingCall) return;
+    const channel = supabase
+      .channel(`ziza:call:${incomingCall.conversation_id}`, { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "signal" }, ({ payload }) => {
+        if (typeof payload !== "object" || payload === null) return;
+        const signal = payload as Record<string, unknown>;
+        if (signal.call_id === incomingCall.call_id
+          && signal.from_user_id === incomingCall.from_user_id
+          && (signal.kind === "decline" || signal.kind === "end")) {
+          incomingCallRef.current = null;
+          setAcceptingCall(false);
+          setIncomingCall(null);
+        }
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [incomingCall, supabase]);
 
   useEffect(() => {
     if (!supabase || !userId) return;
@@ -234,6 +439,68 @@ export function NotificationRuntime() {
     })();
     return () => { active = false; };
   }, [supabase, userId]);
+
+  useEffect(() => {
+    if (!incomingCall) return;
+    let audioContext: AudioContext | null = null;
+    let ringTimer: number | null = null;
+    const stopRingtone = () => {
+      if (ringTimer !== null) window.clearInterval(ringTimer);
+      ringTimer = null;
+      window.navigator.vibrate?.(0);
+      if (audioContext && audioContext.state !== "closed") void audioContext.close();
+      audioContext = null;
+      ringtoneContextRef.current = null;
+    };
+    const ring = () => {
+      if (!audioContext || audioContext.state === "closed") return;
+      const startAt = audioContext.currentTime;
+      for (const offset of [0, 0.42]) {
+        for (const frequency of [440, 480]) {
+          const oscillator = audioContext.createOscillator();
+          const gain = audioContext.createGain();
+          oscillator.frequency.value = frequency;
+          gain.gain.setValueAtTime(0.0001, startAt + offset);
+          gain.gain.exponentialRampToValueAtTime(0.035, startAt + offset + 0.025);
+          gain.gain.exponentialRampToValueAtTime(0.0001, startAt + offset + 0.28);
+          oscillator.connect(gain);
+          gain.connect(audioContext.destination);
+          oscillator.start(startAt + offset);
+          oscillator.stop(startAt + offset + 0.29);
+        }
+      }
+      window.navigator.vibrate?.([500, 300, 500]);
+    };
+    if (typeof window.AudioContext === "function") {
+      try {
+        audioContext = new window.AudioContext();
+        ringtoneContextRef.current = audioContext;
+        void audioContext.resume().catch((error: unknown) => {
+          console.warn("Could not start the incoming call ringtone.", error);
+        });
+        ring();
+        ringTimer = window.setInterval(ring, 2200);
+      } catch (error) {
+        console.warn("Could not initialize the incoming call ringtone.", error);
+      }
+    }
+    const timeout = window.setTimeout(() => {
+      stopRingtone();
+      window.dispatchEvent(new CustomEvent("ziza-call-finished", { detail: incomingCall.call_id }));
+      if (supabase) {
+        void sendCallResponse(supabase, incomingCall, userId).catch((error: unknown) => {
+          console.warn("Could not send the timed-out call response.", error);
+        });
+      }
+      incomingCallRef.current = null;
+      setAcceptingCall(false);
+      setIncomingCall(null);
+    }, 45_000);
+    return () => {
+      window.clearTimeout(timeout);
+      stopRingtone();
+    };
+  }, [incomingCall, supabase, userId]);
 
   useEffect(() => {
     if (!supabase || !userId || !enabled || Capacitor.getPlatform() !== "android") return;
@@ -275,5 +542,99 @@ export function NotificationRuntime() {
     };
   }, [enabled, supabase, userId]);
 
-  return null;
+  async function declineIncomingCall() {
+    if (!incomingCall || !supabase) return;
+    const call = incomingCall;
+    incomingCallRef.current = null;
+    setAcceptingCall(false);
+    setIncomingCall(null);
+    setIncomingCallError("");
+    window.dispatchEvent(new CustomEvent("ziza-call-finished", { detail: call.call_id }));
+    try {
+      await sendCallResponse(supabase, call, userId);
+    } catch (error) {
+      console.warn("Could not decline the incoming call.", error);
+      window.dispatchEvent(new CustomEvent("ziza-toast", { detail: "The call response could not be delivered." }));
+    }
+  }
+
+  async function acceptIncomingCall() {
+    if (!incomingCall || !userId) return;
+    setAcceptingCall(true);
+    setIncomingCallError("");
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Microphone and camera access is not available in this app.");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: incomingCall.mode === "video",
+      });
+      const call = incomingCall;
+      if (incomingCallRef.current?.call_id !== call.call_id) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      setIncomingCallHandoff({
+        conversationId: call.conversation_id,
+        callId: call.call_id,
+        callerId: call.from_user_id,
+        callerName: call.from_name,
+        mode: call.mode,
+        stream,
+      });
+      window.sessionStorage.setItem("ziza-open-conversation", call.conversation_id);
+      incomingCallRef.current = null;
+      setIncomingCall(null);
+      if (window.location.pathname.replace(/\/$/, "") === "/chat") {
+        window.dispatchEvent(new CustomEvent("ziza-open-conversation", { detail: call.conversation_id }));
+        window.dispatchEvent(new Event("ziza-call-handoff"));
+      }
+      router.push("/chat");
+    } catch (error) {
+      setIncomingCallError(error instanceof Error ? error.message : "Could not answer the call.");
+    } finally {
+      setAcceptingCall(false);
+    }
+  }
+
+  return incomingCall ? (
+    <div
+      className="incoming-call-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="incoming-call-title"
+      onPointerDownCapture={() => {
+        const context = ringtoneContextRef.current;
+        if (context?.state === "suspended") {
+          void context.resume().catch((error: unknown) => console.warn("Could not resume the incoming call ringtone.", error));
+        }
+      }}
+    >
+      <section className="incoming-call-card">
+        <div className="incoming-call-avatar">
+          <span className="incoming-call-ring incoming-call-ring-one" />
+          <span className="incoming-call-ring incoming-call-ring-two" />
+          <Avatar name={incomingCall.from_name} url={incomingCall.from_avatar_url} className="incoming-call-photo" />
+        </div>
+        <span className="incoming-call-kicker">ZIZA CALL</span>
+        <h2 id="incoming-call-title">{incomingCall.from_name}</h2>
+        <p>{incomingCall.from_ziza_number ? formatZizaNumber(incomingCall.from_ziza_number) : "Private Ziza Number"}</p>
+        <strong className="incoming-call-description">
+          Incoming Ziza {incomingCall.mode === "video" ? "Video" : "Voice"} Call...
+        </strong>
+        {incomingCallError && <p className="incoming-call-error" role="alert">{incomingCallError}</p>}
+        <div className="incoming-call-actions">
+          <button type="button" className="incoming-call-decline" aria-label="Decline call" onClick={() => void declineIncomingCall()}>
+            <PhoneOff size={23} />
+            <span>Decline</span>
+          </button>
+          <button type="button" className="incoming-call-accept" aria-label="Accept call" disabled={acceptingCall} onClick={() => void acceptIncomingCall()}>
+            {incomingCall.mode === "video" ? <Video size={23} /> : <Phone size={23} />}
+            <span>{acceptingCall ? "Connecting..." : "Accept"}</span>
+          </button>
+        </div>
+      </section>
+    </div>
+  ) : null;
 }

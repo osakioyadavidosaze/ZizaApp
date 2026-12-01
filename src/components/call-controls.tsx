@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, MicOff, Phone, PhoneOff, PictureInPicture2, ScreenShare, Video, VideoOff, X } from "lucide-react";
 import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/lib/database.types";
+import { consumeIncomingCallHandoff, type IncomingCallHandoff } from "@/lib/call-handoff";
 
 type CallMode = "audio" | "video";
 type CallStatus = "idle" | "ringing" | "calling" | "connected";
@@ -153,6 +154,7 @@ export function CallControls({
   const candidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
   const readyPeersRef = useRef(new Set<string>());
   const pendingAcceptsRef = useRef(new Map<string, Signal>());
+  const pendingCallHandoffRef = useRef<IncomingCallHandoff | null>(null);
   const initiatedRef = useRef(false);
   const callStartedAtRef = useRef<number | null>(null);
   const remoteIdsRef = useRef(new Set<string>());
@@ -181,18 +183,22 @@ export function CallControls({
       .forEach((video) => { void video.play().catch(() => {}); });
   }, []);
 
-  const sendSignal = useCallback((signal: Omit<Signal, "from_user_id">) => {
+  const sendSignal = useCallback(async (signal: Omit<Signal, "from_user_id">) => {
     const channel = channelRef.current;
-    if (!channel) return;
-    void channel.send({
-      type: "broadcast",
-      event: "signal",
-      payload: { ...signal, from_user_id: currentUserId },
-    }).then((result) => {
-      if (result !== "ok") onError("Call signaling could not be delivered.");
-    }).catch((caught: unknown) => {
+    if (!channel) return false;
+    try {
+      const result = await channel.send({
+        type: "broadcast",
+        event: "signal",
+        payload: { ...signal, from_user_id: currentUserId },
+      });
+      if (result === "ok") return true;
+      onError("Call signaling could not be delivered.");
+      return false;
+    } catch (caught: unknown) {
       onError(caught instanceof Error ? caught.message : "Call signaling could not be delivered.");
-    });
+      return false;
+    }
   }, [currentUserId, onError]);
 
   const closePeer = useCallback((peerId: string) => {
@@ -211,6 +217,23 @@ export function CallControls({
     setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
     updateConnectionStatus();
   }, [updateConnectionStatus]);
+
+  const closeAllPeers = useCallback(() => {
+    const peers = peersRef.current;
+    peers.forEach((peer) => {
+      peer.ontrack = null;
+      peer.onicecandidate = null;
+      peer.oniceconnectionstatechange = null;
+      peer.onconnectionstatechange = null;
+      peer.close();
+    });
+    peers.clear();
+  }, []);
+
+  const detachRemoteAudio = useCallback(() => {
+    remoteAudioStreamRef.current = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+  }, []);
 
   const createPeer = useCallback((peerId: string) => {
     const existing = peersRef.current.get(peerId);
@@ -326,21 +349,13 @@ export function CallControls({
       });
       if (insertError) onError(`Call ended, but its history could not be saved: ${insertError.message}`);
     }
-    peersRef.current.forEach((peer) => {
-      peer.ontrack = null;
-      peer.onicecandidate = null;
-      peer.oniceconnectionstatechange = null;
-      peer.onconnectionstatechange = null;
-      peer.close();
-    });
-    peersRef.current.clear();
+    closeAllPeers();
     candidatesRef.current.clear();
     remoteIdsRef.current.clear();
     readyPeersRef.current.clear();
     pendingAcceptsRef.current.clear();
     remoteStreamsRef.current.clear();
-    remoteAudioStreamRef.current = null;
-    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    detachRemoteAudio();
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
@@ -354,18 +369,59 @@ export function CallControls({
     setCameraOn(true);
     setSharingScreen(false);
     changeStatus("idle");
-  }, [changeStatus, conversationId, currentUserId, onError, sendSignal, supabase]);
+  }, [changeStatus, closeAllPeers, conversationId, currentUserId, detachRemoteAudio, onError, sendSignal, supabase]);
+
+  const activateCallHandoff = useCallback(async () => {
+    const handoff = pendingCallHandoffRef.current ?? consumeIncomingCallHandoff(conversationId);
+    if (!handoff) return;
+    if (!channelReady) {
+      pendingCallHandoffRef.current = handoff;
+      return;
+    }
+    if (statusRef.current !== "idle"
+      && !(statusRef.current === "ringing" && callIdRef.current === handoff.callId)) {
+      handoff.stream.getTracks().forEach((track) => track.stop());
+      pendingCallHandoffRef.current = null;
+      return;
+    }
+
+    pendingCallHandoffRef.current = null;
+    callIdRef.current = handoff.callId;
+    modeRef.current = handoff.mode;
+    initiatedRef.current = false;
+    callStartedAtRef.current = Date.now();
+    remoteIdsRef.current.add(handoff.callerId);
+    localStreamRef.current = handoff.stream;
+    setMode(handoff.mode);
+    setCallerName(handoff.callerName);
+    setCameraOn(handoff.mode === "video");
+    setMuted(false);
+    setConnectionStatus("connecting");
+    changeStatus("calling");
+    const ready = await sendSignal({
+      kind: "ready",
+      call_id: handoff.callId,
+      to_user_id: handoff.callerId,
+    });
+    const accepted = ready && await sendSignal({
+      kind: "accept",
+      call_id: handoff.callId,
+      to_user_id: handoff.callerId,
+    });
+    if (!accepted) await finishCall(false, false);
+  }, [channelReady, changeStatus, conversationId, finishCall, sendSignal]);
 
   const sendPeerOffer = useCallback(async (signal: Signal) => {
     const peer = createPeer(signal.from_user_id);
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
-    sendSignal({
+    const sent = await sendSignal({
       kind: "offer",
       call_id: signal.call_id,
       to_user_id: signal.from_user_id,
       description: peer.localDescription ?? offer,
     });
+    if (!sent) throw new Error("Could not send the WebRTC offer.");
   }, [createPeer, sendSignal]);
 
   const flushCandidates = useCallback(async (peerId: string, peer: RTCPeerConnection) => {
@@ -418,7 +474,7 @@ export function CallControls({
       return;
     }
     if (signal.kind === "decline") {
-      if (initiatedRef.current) await finishCall(false, true);
+      await finishCall(false, initiatedRef.current);
       return;
     }
     if (signal.kind === "end") {
@@ -507,26 +563,38 @@ export function CallControls({
 
     return () => {
       if (callIdRef.current) sendSignal({ kind: "end", call_id: callIdRef.current, to_user_id: "*" });
-      const peers = peersRef.current;
-      peers.forEach((peer) => {
-        peer.ontrack = null;
-        peer.onicecandidate = null;
-        peer.onconnectionstatechange = null;
-        peer.close();
-      });
-      peers.clear();
+      closeAllPeers();
       localStreamRef.current?.getTracks().forEach((track) => track.stop());
       screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+      pendingCallHandoffRef.current?.stream.getTracks().forEach((track) => track.stop());
+      pendingCallHandoffRef.current = null;
       localStreamRef.current = null;
       screenStreamRef.current = null;
-      remoteAudioStreamRef.current = null;
-      if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+      detachRemoteAudio();
       if (channelRef.current) {
         void supabase.removeChannel(channelRef.current);
         channelRef.current = null;
       }
     };
-  }, [conversationId, currentUserId, onError, sendSignal, supabase]);
+  }, [closeAllPeers, conversationId, currentUserId, detachRemoteAudio, onError, sendSignal, supabase]);
+
+  useEffect(() => {
+    const activate = () => { void activateCallHandoff(); };
+    window.addEventListener("ziza-call-handoff", activate);
+    if (channelReady) activate();
+    return () => window.removeEventListener("ziza-call-handoff", activate);
+  }, [activateCallHandoff, channelReady]);
+
+  useEffect(() => {
+    const finishIncomingCall = (event: Event) => {
+      const callId = (event as CustomEvent<unknown>).detail;
+      if (typeof callId === "string" && callId === callIdRef.current) {
+        void finishCall(false, false);
+      }
+    };
+    window.addEventListener("ziza-call-finished", finishIncomingCall);
+    return () => window.removeEventListener("ziza-call-finished", finishIncomingCall);
+  }, [finishCall]);
 
   async function startCall(nextMode: CallMode) {
     if (!channelReady || statusRef.current !== "idle") return;
@@ -591,7 +659,7 @@ export function CallControls({
       setConnectionStatus("connecting");
       changeStatus("calling");
       const callerId = remoteIdsRef.current.values().next().value as string | undefined;
-      sendSignal({
+      await sendSignal({
         kind: "accept",
         call_id: callIdRef.current,
         to_user_id: callerId ?? "*",

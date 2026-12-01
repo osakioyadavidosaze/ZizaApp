@@ -7,14 +7,14 @@ import { ChangeEvent, FormEvent, KeyboardEvent, useCallback, useEffect, useMemo,
 import React from "react";
 import { useRouter } from "next/navigation";
 import {
-  ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText, Flame,
+  ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText,
   ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
   Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy, Crown,
 } from "lucide-react";
 import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import { formatZizaNumber } from "@/lib/auth";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
-import type { Contact, Conversation, Database, Message, Profile, Streak, Story } from "@/lib/database.types";
+import type { Contact, Conversation, Database, Message, Profile, Story } from "@/lib/database.types";
 import { ContactSearchDialog } from "@/components/contact-search-dialog";
 import { Avatar } from "@/components/ui/avatar";
 import { compressImage } from "@/lib/compress-image";
@@ -23,6 +23,7 @@ import { VaultShareDialog } from "@/components/vault-share-dialog";
 import { CallControls } from "@/components/call-controls";
 import type { VaultFile } from "@/lib/database.types";
 import { NOTIFICATIONS_ENABLED_KEY, PUSH_TOKEN_KEY } from "@/lib/notifications";
+import { publishUnreadConversationCount } from "@/lib/unread-count";
 
 type ChatMessage = Message & {
   tempId?: string;
@@ -37,7 +38,6 @@ type ChatView = {
   members: ProfileRow[];
   title: string;
   lastMessage: ChatMessage | null;
-  streak: Streak | null;
   unread: number;
   lastReadAt: string;
 };
@@ -55,8 +55,6 @@ type MessageView = Message & {
 type ChatStory = Story & { person: Profile; signedUrl: string | null };
 type BroadcastHint = { conversation_id: string; message_id: string };
 type BroadcastTyping = { conversation_id: string; user_id: string; is_typing: boolean };
-
-const QUICK_EMOJIS = ["😀", "😂", "🥹", "😍", "🔥", "💜", "👏", "✨", "👍", "❤️", "🎉", "🙏"];
 
 type ErrorBoundaryState = { hasError: boolean; error: Error | null };
 
@@ -200,16 +198,6 @@ function formatDuration(seconds: number) {
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function streakState(streak: Streak | null) {
-  if (!streak?.expires_at) return { count: 0, warning: false };
-  const expires = new Date(streak.expires_at).getTime();
-  const remaining = expires - Date.now();
-  return {
-    count: remaining > 0 ? streak.current_count : 0,
-    warning: remaining > 0 && remaining <= 4 * 60 * 60 * 1000,
-  };
-}
-
 function sortMessages(messages: MessageView[]) {
   return messages.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
 }
@@ -288,7 +276,7 @@ export function ChatDashboard() {
   const [reply, setReply] = useState<MessageView | null>(null);
   const [editingId, setEditingId] = useState("");
   const [editDraft, setEditDraft] = useState("");
-  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [mobileActionsMessageId, setMobileActionsMessageId] = useState("");
   const [typing, setTyping] = useState(false);
   const [typingConversations, setTypingConversations] = useState<Set<string>>(() => new Set());
   const [online, setOnline] = useState(false);
@@ -326,6 +314,10 @@ export function ChatDashboard() {
   const syncInProgressRef = useRef(new Set<string>());
   const pendingSendsRef = useRef(new Set<string>());
   const sendSubmitLockRef = useRef(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const lastMessageTapRef = useRef<{ messageId: string; at: number } | null>(null);
 
   useEffect(() => {
     chatsRef.current = chats;
@@ -357,6 +349,7 @@ export function ChatDashboard() {
 
   const selectConversation = useCallback((conversationId: string) => {
     activeIdRef.current = conversationId;
+    setMobileActionsMessageId("");
     setActiveId(conversationId);
     setMessages(messagesCacheRef.current.get(conversationId) ?? []);
   }, []);
@@ -382,6 +375,107 @@ export function ChatDashboard() {
       .sort((a, b) => new Date(b.items[b.items.length - 1].created_at).getTime() - new Date(a.items[a.items.length - 1].created_at).getTime());
   }, [stories]);
   const viewingStory = viewingStoryIndex === null ? null : stories[viewingStoryIndex] ?? null;
+  const unreadConversationsCount = chats.filter((chat) => chat.unread > 0).length;
+
+  useEffect(() => {
+    publishUnreadConversationCount(unreadConversationsCount);
+  }, [unreadConversationsCount]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const updateActiveConversation = () => {
+      const activeChatIsVisible = Boolean(activeId)
+        && chatsRef.current.some((chat) => chat.conversation.id === activeId)
+        && (!window.matchMedia("(max-width: 767px)").matches || mobileChatOpenRef.current);
+      root.dataset.zizaActiveConversation = activeChatIsVisible ? activeId : "";
+    };
+    updateActiveConversation();
+    const mediaQuery = window.matchMedia("(max-width: 767px)");
+    mediaQuery.addEventListener("change", updateActiveConversation);
+    return () => {
+      mediaQuery.removeEventListener("change", updateActiveConversation);
+      delete root.dataset.zizaActiveConversation;
+    };
+  }, [activeId, mobileChatOpen]);
+
+  useEffect(() => {
+    const openConversation = (event: Event) => {
+      const conversationId = (event as CustomEvent<unknown>).detail;
+      if (typeof conversationId !== "string") return;
+      window.sessionStorage.setItem("ziza-open-conversation", conversationId);
+      if (!chatsRef.current.some((chat) => chat.conversation.id === conversationId)) return;
+      window.sessionStorage.removeItem("ziza-open-conversation");
+      selectConversation(conversationId);
+      mobileChatOpenRef.current = true;
+      setMobileChatOpen(true);
+    };
+    window.addEventListener("ziza-open-conversation", openConversation);
+    return () => window.removeEventListener("ziza-open-conversation", openConversation);
+  }, [selectConversation]);
+
+  useEffect(() => {
+    const conversationId = window.sessionStorage.getItem("ziza-open-conversation");
+    if (!conversationId || !chats.some((chat) => chat.conversation.id === conversationId)) return;
+    window.sessionStorage.removeItem("ziza-open-conversation");
+    selectConversation(conversationId);
+    mobileChatOpenRef.current = true;
+    setMobileChatOpen(true);
+  }, [chats, selectConversation]);
+
+  useEffect(() => {
+    if (!mobileActionsMessageId) return;
+    const dismissOutside = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".message-line.mobile-actions-open")) return;
+      setMobileActionsMessageId("");
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    return () => document.removeEventListener("pointerdown", dismissOutside);
+  }, [mobileActionsMessageId]);
+
+  useEffect(() => () => {
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+  }, []);
+
+  function startMessageLongPress(messageId: string, x: number, y: number) {
+    if (!window.matchMedia("(max-width: 767px)").matches) return;
+    touchStartRef.current = { x, y };
+    longPressTriggeredRef.current = false;
+    lastMessageTapRef.current = null;
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      setMobileActionsMessageId(messageId);
+    }, 400);
+  }
+
+  function moveMessageLongPress(x: number, y: number) {
+    const start = touchStartRef.current;
+    if (!start || Math.hypot(x - start.x, y - start.y) < 12) return;
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
+  }
+
+  function endMessageLongPress() {
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
+    touchStartRef.current = null;
+  }
+
+  function handleMessageTap(messageId: string, timestamp: number) {
+    if (!window.matchMedia("(max-width: 767px)").matches) return;
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
+    const lastTap = lastMessageTapRef.current;
+    if (lastTap?.messageId === messageId && timestamp - lastTap.at < 350) {
+      setMobileActionsMessageId(messageId);
+      lastMessageTapRef.current = null;
+      return;
+    }
+    lastMessageTapRef.current = { messageId, at: timestamp };
+  }
 
   const updateConversationPreview = useCallback((message: ChatMessage, countUnread = true) => {
     setChats((current) => {
@@ -560,15 +654,23 @@ export function ChatDashboard() {
 
   const markConversationRead = useCallback(async (conversationId: string) => {
     if (!supabase) return;
-    const { error: readError } = await supabase.rpc("mark_conversation_read", { p_conversation_id: conversationId });
-    if (readError) {
-      setError(readError.message);
-      return;
-    }
+    const previous = chatsRef.current.find((chat) => chat.conversation.id === conversationId);
     const lastReadAt = new Date().toISOString();
     setChats((current) => current.map((chat) =>
       chat.conversation.id === conversationId ? { ...chat, unread: 0, lastReadAt } : chat,
     ));
+    const { error: readError } = await supabase.rpc("mark_conversation_read", { p_conversation_id: conversationId });
+    if (readError) {
+      setError(readError.message);
+      if (previous) {
+        setChats((current) => current.map((chat) =>
+          chat.conversation.id === conversationId && chat.unread === 0 && chat.lastReadAt === lastReadAt
+            ? { ...chat, unread: previous.unread, lastReadAt: previous.lastReadAt }
+            : chat,
+        ));
+      }
+      return;
+    }
   }, [supabase]);
 
   const syncNewMessages = useCallback(async (conversationId: string) => {
@@ -689,7 +791,6 @@ export function ChatDashboard() {
           supabase.from("conversations").select("*").in("id", conversationIds),
           supabase.from("conversation_members").select("*").in("conversation_id", conversationIds),
           supabase.from("messages").select("*").in("conversation_id", conversationIds).order("created_at", { ascending: false }).limit(300),
-          supabase.from("streaks").select("*").in("conversation_id", conversationIds),
         ])
       : null;
     if (conversationResult?.some((result) => result.error)) {
@@ -701,7 +802,6 @@ export function ChatDashboard() {
     const conversationRows = conversationResult?.[0].data ?? [];
     const allMembers = conversationResult?.[1].data ?? [];
     const recentMessages = conversationResult?.[2].data ?? [];
-    const streakRows = conversationResult?.[3].data ?? [];
     const otherIds = new Set<string>();
     for (const member of allMembers) {
       if (member.user_id !== userId && !blockedIds.has(member.user_id)) otherIds.add(member.user_id);
@@ -736,7 +836,6 @@ export function ChatDashboard() {
       return { ...story, person, signedUrl };
     }));
     setStories(storyViews.filter((story): story is ChatStory => story !== null).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()));
-    const streakByConversation = new Map((streakRows ?? []).map((streak) => [streak.conversation_id, streak]));
     const chatsLoaded: ChatView[] = (conversationRows ?? []).flatMap((conversation) => {
       const otherPeople = allMembers.flatMap((member): ProfileRow[] => {
         if (member.conversation_id !== conversation.id || member.user_id === userId || blockedIds.has(member.user_id)) return [];
@@ -758,7 +857,6 @@ export function ChatDashboard() {
         members: [ownProfile, ...otherPeople],
         title: conversation.type === "group" ? conversation.name ?? otherPeople.map((member) => member.display_name).join(", ") : person.display_name,
         lastMessage,
-        streak: streakByConversation.get(conversation.id) ?? null,
         unread,
         lastReadAt: ownMembership?.last_read_at ?? new Date(0).toISOString(),
       }];
@@ -1710,7 +1808,7 @@ export function ChatDashboard() {
           <button className="add-contact-button" title="Find someone by Ziza Number" onClick={() => setSearchOpen(true)}><Plus size={18} /></button>
         </div>
         <div className="list-tabs">
-          <button className={listMode === "chats" ? "active" : ""} onClick={() => setListMode("chats")}>Messages <span>{chats.length || ""}</span></button>
+          <button className={listMode === "chats" ? "active" : ""} onClick={() => setListMode("chats")}>Messages <span>{chats.length || ""}</span>{unreadConversationsCount > 0 && <b className="nav-unread-count">{unreadConversationsCount > 99 ? "99+" : unreadConversationsCount}</b>}</button>
           <button className={listMode === "requests" ? "active" : ""} onClick={() => setListMode("requests")}>Requests {pending.length > 0 && <span className="unread-badge">{pending.length}</span>}</button>
         </div>
 
@@ -1718,9 +1816,7 @@ export function ChatDashboard() {
           {listMode === "chats" ? (
             <>
               <div className="list-label">YOUR CONVERSATIONS</div>
-              {loading ? <div className="chat-skeleton-list" aria-label="Loading conversations">{Array.from({ length: 5 }, (_, index) => <div className="chat-skeleton-row" key={index}><i /><span><b /><small /></span></div>)}</div> : filteredChats.length ? filteredChats.map((chat) => {
-                const streak = streakState(chat.streak);
-                return (
+              {loading ? <div className="chat-skeleton-list" aria-label="Loading conversations">{Array.from({ length: 5 }, (_, index) => <div className="chat-skeleton-row" key={index}><i /><span><b /><small /></span></div>)}</div> : filteredChats.length ? filteredChats.map((chat) => (
                   <button className={`chat-row ${activeId === chat.conversation.id ? "active" : ""}`} key={chat.conversation.id} onClick={() => { selectConversation(chat.conversation.id); mobileChatOpenRef.current = true; setMobileChatOpen(true); }}>
                     <Avatar name={chat.title} url={chat.person.avatar_url} />
                     <span className="chat-row-main">
@@ -1744,14 +1840,12 @@ export function ChatDashboard() {
                                         : "Say hello")}
                         </span>
                         <span className="preview-icons">
-                          {streak.count > 0 && <span className={`streak-badge ${streak.warning ? "warning" : ""}`} title={streak.warning ? "Streak expires soon" : "Active streak"}><Flame size={12} />{streak.count}{streak.warning && <Clock3 size={10} />}</span>}
                           {chat.unread > 0 && <span className="unread-badge">{chat.unread > 99 ? "99+" : chat.unread}</span>}
                         </span>
                       </span>
                     </span>
                   </button>
-                );
-              }) : <div className="sidebar-empty">{filter ? "No chats match that search." : "No conversations yet. Find a friend by their Ziza Number."}</div>}
+                )) : <div className="sidebar-empty">{filter ? "No chats match that search." : "No conversations yet. Find a friend by their Ziza Number."}</div>}
             </>
           ) : (
             <>
@@ -1799,7 +1893,6 @@ export function ChatDashboard() {
                 <div className="chat-person-copy"><strong>{activeChat.title}{activeChat.conversation.type === "direct" && activeChat.person.is_pro && <span className="pro-badge chat-pro-badge"><Crown size={10} /> Pro</span>}</strong><span>{activeChat.conversation.type === "group" ? `Group · ${activeChat.members.length} members` : typing ? <><i className="online-dot" /> Typing…</> : activeChat.person.hide_online_status ? "Status hidden" : online ? <><i className="online-dot" /> Online</> : "Offline"} {activeChat.conversation.type === "direct" && <><span className="number-separator">·</span> <span className="ziza-number-pill"><Phone size={10} /> {formatZizaNumber(activeChat.person.ziza_number)}</span></>}</span></div>
               </div>
               <div className="chat-top-actions">
-                {streakState(activeChat.streak).count > 0 && <div className="chat-streak-pill"><Flame size={15} /><b>{streakState(activeChat.streak).count}</b><span>{streakState(activeChat.streak).warning ? "Expires soon" : "day streak"}</span></div>}
                 {supabase && profile && <CallControls
                   supabase={supabase}
                   conversationId={activeChat.conversation.id}
@@ -1822,7 +1915,7 @@ export function ChatDashboard() {
                 const showDate = !previous || new Date(previous.created_at).toDateString() !== new Date(message.created_at).toDateString();
                 return (
                   <MessageErrorBoundary key={message.tempId ?? message.id}>
-                    <div className={`message-line ${isOwn ? "own" : "other"}`}>
+                    <div className={`message-line ${isOwn ? "own" : "other"} ${mobileActionsMessageId === message.id ? "mobile-actions-open" : ""}`}>
                       {!isOwn && <Avatar name={senderProfile.display_name} url={senderProfile.avatar_url} />}
                       <div className="message-content">
                         {showDate && <div className="feed-date">{new Date(message.created_at).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}</div>}
@@ -1834,7 +1927,26 @@ export function ChatDashboard() {
                           </form>
                         ) : (
                           <>
-                            <div className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}>
+                            <div
+                              className={`message-bubble ${message.deleted_at ? "deleted" : ""}`}
+                              onTouchStart={(event) => {
+                                const touch = event.touches[0];
+                                if (touch) startMessageLongPress(message.id, touch.clientX, touch.clientY);
+                              }}
+                              onTouchMove={(event) => {
+                                const touch = event.touches[0];
+                                if (touch) moveMessageLongPress(touch.clientX, touch.clientY);
+                              }}
+                              onTouchEnd={endMessageLongPress}
+                              onTouchCancel={endMessageLongPress}
+                              onContextMenu={(event) => {
+                                if (window.matchMedia("(max-width: 767px)").matches) {
+                                  event.preventDefault();
+                                  setMobileActionsMessageId(message.id);
+                                }
+                              }}
+                              onClick={(event) => handleMessageTap(message.id, event.timeStamp)}
+                            >
                               {replyMessage && !message.deleted_at && <div className="reply-quote"><b>{replyMessage.sender_id === profile?.id ? "You" : activeChat.members.find((member) => member.id === replyMessage.sender_id)?.display_name ?? activeChat.person.display_name}</b>{replyMessage.deleted_at ? "Message deleted" : replyMessage.body ?? "Attachment"}</div>}
                               {message.deleted_at ? <p className="message-body">This message was deleted</p>
                                 : message.mediaUnavailable ? <div className="message-placeholder">Media is no longer available</div>
@@ -1891,10 +2003,10 @@ export function ChatDashboard() {
                         )}
                       </div>
                       {!message.deleted_at && message.status !== "sending" && message.status !== "failed" && <div className="message-actions">
-                        <button title="Reply" onClick={() => setReply(message)}><MessageCircle size={13} /></button>
-                        <button title="React" onClick={() => void toggleReaction(message, "💜")}><Smile size={13} /></button>
-                        {isOwn && <button title="Edit message" onClick={() => { setEditingId(message.id); setEditDraft(message.body ?? ""); }}><Sticker size={13} /></button>}
-                        {isOwn && <button title="Delete for everyone" onClick={() => void deleteMessage(message.id)}><X size={13} /></button>}
+                        <button title="Reply" onClick={() => { setMobileActionsMessageId(""); setReply(message); }}><MessageCircle size={13} /></button>
+                        <button title="React" onClick={() => { setMobileActionsMessageId(""); void toggleReaction(message, "💜"); }}><Smile size={13} /></button>
+                        {isOwn && <button title="Edit message" onClick={() => { setMobileActionsMessageId(""); setEditingId(message.id); setEditDraft(message.body ?? ""); }}><Sticker size={13} /></button>}
+                        {isOwn && <button title="Delete for everyone" onClick={() => { setMobileActionsMessageId(""); void deleteMessage(message.id); }}><X size={13} /></button>}
                       </div>}
                     </div>
                   </MessageErrorBoundary>
@@ -1921,7 +2033,6 @@ export function ChatDashboard() {
                 ) : (
                   <>
                     <div className="composer-tools">
-                      <button className="composer-tool" type="button" title="Add emoji" onClick={() => setEmojiOpen((value) => !value)}><Smile size={17} /></button>
                       <button className="composer-tool" type="button" title="Share from Vault" onClick={() => setVaultShareOpen(true)}><HardDrive size={17} /></button>
                       <button className="composer-tool" type="button" title="Attach image or file" onClick={() => fileInputRef.current?.click()}><Paperclip size={17} /></button>
                       <input ref={fileInputRef} hidden type="file" accept="image/*,video/*,.pdf,.txt,.docx" onChange={(event) => void handleFileChange(event)} />
@@ -1931,7 +2042,6 @@ export function ChatDashboard() {
                   </>
                 )}
               </form>
-              {emojiOpen && <div className="emoji-popover"><div className="emoji-grid">{QUICK_EMOJIS.map((emoji) => <button type="button" key={emoji} onClick={() => { setDraft((value) => value + emoji); setEmojiOpen(false); }}>{emoji}</button>)}</div></div>}
               <div className="composer-caption">{recording ? "Cancel or stop to preview your voice note" : voiceDraft ? "Preview your voice note before sending" : "Enter to send · Shift + Enter for a new line"}<span><LockKeyhole size={10} /> Private conversation</span></div>
             </div>
           </>
@@ -1957,16 +2067,12 @@ export function ChatDashboard() {
       {searchOpen && profile && <ContactSearchDialog onClose={() => setSearchOpen(false)} onContact={async (person) => { setSearchOpen(false); await openContact(person.id); }} onRequestSent={async () => { await loadDashboard(); }} />}
       {viewingStory && viewingStoryIndex !== null && <StoryViewer story={viewingStory} index={viewingStoryIndex} total={stories.length} onClose={() => setViewingStoryIndex(null)} onNavigate={moveStory} />}
 
-      {typeof window !== "undefined" && window.innerWidth <= 767 && (
-        <>
-          <nav className="mobile-bottom-tabs">
-            <button className={activeId ? "" : "active"} aria-label="Chats" onClick={closeMobileChat}><MessageCircle size={18} /><span>Chats</span></button>
-            <button aria-label="Vault" onClick={() => router.push("/vault")}><HardDrive size={18} /><span>Vault</span></button>
-            <button aria-label="Stories" onClick={() => router.push("/stories")}><Sparkles size={18} /><span>Stories</span></button>
-            <button aria-label="Settings" onClick={() => router.push("/settings")}><Settings2 size={18} /><span>Settings</span></button>
-          </nav>
-        </>
-      )}
+      <nav className="mobile-bottom-tabs">
+        <button className={activeId ? "" : "active"} aria-label={`Chats${unreadConversationsCount ? `, ${unreadConversationsCount} unread conversations` : ""}`} onClick={closeMobileChat}><span className="mobile-tab-icon"><MessageCircle size={18} />{unreadConversationsCount > 0 && <b className="nav-unread-count">{unreadConversationsCount > 99 ? "99+" : unreadConversationsCount}</b>}</span><span>Chats</span></button>
+        <button aria-label="Vault" onClick={() => router.push("/vault")}><HardDrive size={18} /><span>Vault</span></button>
+        <button aria-label="Stories" onClick={() => router.push("/stories")}><Sparkles size={18} /><span>Stories</span></button>
+        <button aria-label="Settings" onClick={() => router.push("/settings")}><Settings2 size={18} /><span>Settings</span></button>
+      </nav>
     </main>
   );
 }
