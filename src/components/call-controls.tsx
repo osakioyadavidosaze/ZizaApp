@@ -38,7 +38,7 @@ async function sendCallNotification(
   mode: CallMode,
 ) {
   const channel = supabase.channel(`ziza:call-notifications:${conversationId}`, {
-    config: { private: true, broadcast: { self: false } },
+    config: { broadcast: { self: false } },
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -49,7 +49,7 @@ async function sendCallNotification(
           resolve();
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
           window.clearTimeout(timeout);
-          reject(new Error("Call notification authorization failed. Apply supabase/push_notifications.sql."));
+          reject(new Error("Call notification channel is unavailable."));
         }
       });
     });

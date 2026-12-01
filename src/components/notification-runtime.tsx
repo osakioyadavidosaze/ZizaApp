@@ -120,7 +120,7 @@ export function NotificationRuntime() {
     const addCallChannel = (conversationId: string) => {
       if (callChannels.has(conversationId)) return;
       const callChannel = supabase
-        .channel(`ziza:call-notifications:${conversationId}`, { config: { private: true, broadcast: { self: false } } })
+        .channel(`ziza:call-notifications:${conversationId}`, { config: { broadcast: { self: false } } })
         .on("broadcast", { event: "invite" }, ({ payload }) => {
           if (!notificationsAreEnabled()
             || !isIncomingCall(payload, userId, conversationId)
@@ -134,11 +134,7 @@ export function NotificationRuntime() {
             route: "/chat/",
           }).catch(reportNotificationError);
         })
-        .subscribe((status) => {
-          if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-            reportNotificationError(new Error("Private call notifications are unavailable. Apply supabase/push_notifications.sql."));
-          }
-        });
+        .subscribe();
       callChannels.set(conversationId, callChannel);
     };
 
