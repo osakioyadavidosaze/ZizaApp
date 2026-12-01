@@ -11,7 +11,7 @@ import {
   ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
   Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy, Crown,
 } from "lucide-react";
-import type { RealtimeChannel } from "@supabase/supabase-js";
+import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import { formatZizaNumber } from "@/lib/auth";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { Contact, Conversation, Database, Message, Profile, Streak, Story } from "@/lib/database.types";
@@ -53,6 +53,8 @@ type MessageView = Message & {
 };
 
 type ChatStory = Story & { person: Profile; signedUrl: string | null };
+type BroadcastHint = { conversation_id: string; message_id: string };
+type BroadcastTyping = { conversation_id: string; user_id: string; is_typing: boolean };
 
 const QUICK_EMOJIS = ["😀", "😂", "🥹", "😍", "🔥", "💜", "👏", "✨", "👍", "❤️", "🎉", "🙏"];
 
@@ -132,6 +134,50 @@ function isMessageReceipt(value: unknown): value is { message_id: string; user_i
     && "user_id" in value && typeof value.user_id === "string"
     && "delivered_at" in value && (value.delivered_at === null || typeof value.delivered_at === "string")
     && "read_at" in value && (value.read_at === null || typeof value.read_at === "string");
+}
+
+function isBroadcastHint(value: unknown): value is BroadcastHint {
+  return typeof value === "object" && value !== null
+    && "conversation_id" in value && typeof value.conversation_id === "string"
+    && "message_id" in value && typeof value.message_id === "string";
+}
+
+function isBroadcastTyping(value: unknown): value is BroadcastTyping {
+  return typeof value === "object" && value !== null
+    && "conversation_id" in value && typeof value.conversation_id === "string"
+    && "user_id" in value && typeof value.user_id === "string"
+    && "is_typing" in value && typeof value.is_typing === "boolean";
+}
+
+async function sendBroadcastEvent(
+  supabase: SupabaseClient<Database>,
+  topic: string,
+  event: "message_hint" | "typing",
+  payload: Record<string, string | boolean>,
+) {
+  const channel = supabase.channel(topic, { config: { broadcast: { self: false } } });
+  let timeout: number | null = null;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timeout = window.setTimeout(() => reject(new Error("Realtime broadcast subscription timed out.")), 5000);
+      channel.subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (timeout !== null) window.clearTimeout(timeout);
+          timeout = null;
+          resolve();
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          if (timeout !== null) window.clearTimeout(timeout);
+          timeout = null;
+          reject(new Error("Realtime broadcast channel is unavailable."));
+        }
+      });
+    });
+    const result = await channel.send({ type: "broadcast", event, payload });
+    if (result !== "ok") throw new Error("Realtime broadcast was not accepted.");
+  } finally {
+    if (timeout !== null) window.clearTimeout(timeout);
+    await supabase.removeChannel(channel);
+  }
 }
 
 function getErrorMessage(error: unknown, fallback: string) {
@@ -244,6 +290,7 @@ export function ChatDashboard() {
   const [editDraft, setEditDraft] = useState("");
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [typing, setTyping] = useState(false);
+  const [typingConversations, setTypingConversations] = useState<Set<string>>(() => new Set());
   const [online, setOnline] = useState(false);
   const [sending, setSending] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -253,17 +300,20 @@ export function ChatDashboard() {
   const [publishingStory, setPublishingStory] = useState(false);
   const [localPreviews, setLocalPreviews] = useState<Map<string, string>>(new Map());
   const [uploadProgress, setUploadProgress] = useState<Map<string, number>>(new Map());
-  const channelRef = useRef<RealtimeChannel | null>(null);
+  const chatChannelsRef = useRef(new Map<string, RealtimeChannel>());
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingConversationTimersRef = useRef(new Map<string, number>());
+  const typingAnnouncedRef = useRef<string | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const backgroundFetchRef = useRef<number | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunks = useRef<Blob[]>([]);
-  const voiceFilesRef = useRef(new Map<string, File>());
-  const uploadedVoicePathsRef = useRef(new Set<string>());
+  const pendingMediaFilesRef = useRef(new Map<string, File>());
+  const uploadedMediaPathsRef = useRef(new Set<string>());
   const voiceObjectUrlsRef = useRef(new Map<string, string>());
   const voiceDraftUrlRef = useRef<string | null>(null);
   const localPreviewUrlsRef = useRef(new Set<string>());
+  const localPreviewByTempRef = useRef(new Map<string, string>());
   const discardRecordingRef = useRef(false);
   const recordTimer = useRef<number | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -271,10 +321,39 @@ export function ChatDashboard() {
   const storyInputRef = useRef<HTMLInputElement>(null);
   const activeIdRef = useRef(activeId);
   const mobileChatOpenRef = useRef(mobileChatOpen);
+  const chatsRef = useRef(chats);
   const messagesCacheRef = useRef(new Map<string, MessageView[]>());
   const syncInProgressRef = useRef(new Set<string>());
   const pendingSendsRef = useRef(new Set<string>());
   const sendSubmitLockRef = useRef(false);
+
+  useEffect(() => {
+    chatsRef.current = chats;
+  }, [chats]);
+
+  const updateRemoteTyping = useCallback((conversationId: string, isTyping: boolean) => {
+    const existingTimer = typingConversationTimersRef.current.get(conversationId);
+    if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+    setTypingConversations((current) => {
+      const next = new Set(current);
+      if (isTyping) next.add(conversationId);
+      else next.delete(conversationId);
+      return next;
+    });
+    if (isTyping) {
+      const timer = window.setTimeout(() => {
+        typingConversationTimersRef.current.delete(conversationId);
+        setTypingConversations((current) => {
+          const next = new Set(current);
+          next.delete(conversationId);
+          return next;
+        });
+      }, 3000);
+      typingConversationTimersRef.current.set(conversationId, timer);
+    } else {
+      typingConversationTimersRef.current.delete(conversationId);
+    }
+  }, []);
 
   const selectConversation = useCallback((conversationId: string) => {
     activeIdRef.current = conversationId;
@@ -314,7 +393,10 @@ export function ChatDashboard() {
         const pending = message.tempId
           ? undefined
           : findPendingMessage(messagesCacheRef.current.get(message.conversation_id) ?? [], message);
-        const isDuplicate = previous?.id === message.id
+        const alreadyCached = (messagesCacheRef.current.get(message.conversation_id) ?? [])
+          .some((cachedMessage) => cachedMessage.id === message.id);
+        const isDuplicate = alreadyCached
+          || previous?.id === message.id
           || Boolean(message.tempId && previous?.tempId === message.tempId)
           || Boolean(pending);
         if (previous && !isDuplicate && new Date(previous.created_at) > new Date(message.created_at)) return chat;
@@ -359,6 +441,9 @@ export function ChatDashboard() {
     if (voiceDraftUrlRef.current) URL.revokeObjectURL(voiceDraftUrlRef.current);
     for (const url of localPreviewUrlsRef.current) URL.revokeObjectURL(url);
     localPreviewUrlsRef.current.clear();
+    localPreviewByTempRef.current.clear();
+    for (const timer of typingConversationTimersRef.current.values()) window.clearTimeout(timer);
+    typingConversationTimersRef.current.clear();
   }, []);
 
   const upsertMessage = useCallback((message: MessageView) => {
@@ -438,8 +523,8 @@ export function ChatDashboard() {
       const pending = findPendingMessage(cached, message);
       if (!pending?.tempId) return message;
       reconciledTempIds.add(pending.tempId);
-      voiceFilesRef.current.delete(pending.tempId);
-      if (message.media_path) uploadedVoicePathsRef.current.delete(message.media_path);
+      pendingMediaFilesRef.current.delete(pending.tempId);
+      if (message.media_path) uploadedMediaPathsRef.current.delete(message.media_path);
       return { ...message, tempId: pending.tempId };
     });
     const loadedIds = new Set(hydrated.map((message) => message.id));
@@ -492,7 +577,7 @@ export function ChatDashboard() {
     try {
       const cached = messagesCacheRef.current.get(conversationId) ?? [];
       const latestCreatedAt = cached
-        .filter((message) => message.status === "sent" && !message.tempId)
+        .filter((message) => message.status === "sent")
         .reduce<string | null>((latest, message) => (
           latest === null || message.created_at > latest ? message.created_at : latest
         ), null);
@@ -500,7 +585,7 @@ export function ChatDashboard() {
         .from("messages")
         .select("*")
         .eq("conversation_id", conversationId);
-      if (latestCreatedAt) query = query.gt("created_at", latestCreatedAt);
+      if (latestCreatedAt) query = query.gte("created_at", latestCreatedAt);
       const { data: rows, error: syncError } = await query.order("created_at", { ascending: true }).limit(100);
       if (syncError) throw syncError;
       if (!rows?.length) return;
@@ -510,7 +595,7 @@ export function ChatDashboard() {
       for (const message of hydrated) {
         const current = messagesCacheRef.current.get(conversationId) ?? [];
         const pending = findPendingMessage(current, message);
-        if (pending?.tempId) voiceFilesRef.current.delete(pending.tempId);
+        if (pending?.tempId) pendingMediaFilesRef.current.delete(pending.tempId);
         const confirmed = pending?.tempId ? { ...message, tempId: pending.tempId } : message;
         updateConversationPreview(confirmed);
         upsertMessage(confirmed);
@@ -734,7 +819,7 @@ export function ChatDashboard() {
       }
       const message = row;
       const pending = findPendingMessage(messagesCacheRef.current.get(message.conversation_id) ?? [], message);
-      if (pending?.tempId) voiceFilesRef.current.delete(pending.tempId);
+      if (pending?.tempId) pendingMediaFilesRef.current.delete(pending.tempId);
       const confirmed: MessageView = {
         ...message,
         ...(pending ? { tempId: pending.tempId } : {}),
@@ -825,6 +910,21 @@ export function ChatDashboard() {
           recoverRealtime("Live chat updates are unavailable. Check your Supabase Realtime configuration.");
         }
       });
+    const inboxChannel = supabase
+      .channel(`ziza:inbox:${currentUserId}`, { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "message_hint" }, ({ payload }) => {
+        if (!isBroadcastHint(payload)
+          || !chatsRef.current.some((chat) => chat.conversation.id === payload.conversation_id)) return;
+        void syncNewMessages(payload.conversation_id);
+      })
+      .on("broadcast", { event: "typing" }, ({ payload }) => {
+        if (!isBroadcastTyping(payload)
+          || payload.user_id === currentUserId
+          || !chatsRef.current.some((chat) => chat.conversation.id === payload.conversation_id
+            && chat.members.some((member) => member.id === payload.user_id))) return;
+        updateRemoteTyping(payload.conversation_id, payload.is_typing);
+      })
+      .subscribe();
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         reloadDashboard();
@@ -837,8 +937,9 @@ export function ChatDashboard() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("focus", reloadDashboard);
       void supabase.removeChannel(channel);
+      void supabase.removeChannel(inboxChannel);
     };
-  }, [currentUserId, markConversationRead, patchMessage, realtimeRetry, recoverRealtime, supabase, updateConversationPreview, upsertMessage]);
+  }, [currentUserId, markConversationRead, patchMessage, realtimeRetry, recoverRealtime, supabase, syncNewMessages, updateConversationPreview, updateRemoteTyping, upsertMessage]);
 
   useEffect(() => {
     if (!activeId || !currentUserId || currentUserHidesOnline === undefined || !supabase) {
@@ -849,10 +950,18 @@ export function ChatDashboard() {
     if (isChatVisible()) void markConversationRead(activeId);
 
     const channel = supabase
-      .channel(`ziza:conversation:${activeId}:${crypto.randomUUID()}`, { config: { broadcast: { self: false }, presence: { key: currentUserId } } })
+      .channel(`ziza:chat:${activeId}`, { config: { broadcast: { self: false }, presence: { key: currentUserId } } })
       .on("broadcast", { event: "typing" }, ({ payload }) => {
         const senderId = typeof payload?.user_id === "string" ? payload.user_id : "";
-        if (senderId !== currentUserId) setTyping(Boolean(payload?.is_typing));
+        if (senderId !== currentUserId && typeof payload?.is_typing === "boolean") {
+          setTyping(payload.is_typing);
+          updateRemoteTyping(activeId, payload.is_typing);
+        }
+      })
+      .on("broadcast", { event: "message_hint" }, ({ payload }) => {
+        if (isBroadcastHint(payload) && payload.conversation_id === activeId) {
+          void syncNewMessages(activeId);
+        }
       })
       .on("presence", { event: "sync" }, () => {
         const entries = Object.values(channel.presenceState()).flat() as Array<{ user_id?: string }>;
@@ -865,7 +974,7 @@ export function ChatDashboard() {
           recoverRealtime("Live conversation updates are unavailable. Check your Supabase Realtime configuration.");
         }
       });
-    channelRef.current = channel;
+    chatChannelsRef.current.set(activeId, channel);
 
     const handleResume = () => {
       if (document.visibilityState !== "visible") return;
@@ -893,9 +1002,9 @@ export function ChatDashboard() {
     }
 
     backgroundFetchRef.current = window.setInterval(() => {
-        if (document.visibilityState !== "visible") return;
-        void syncNewMessages(activeId);
-    }, 2500);
+      if (document.visibilityState !== "visible") return;
+      void syncNewMessages(activeId);
+    }, 1500);
 
     return () => {
       disposed = true;
@@ -908,11 +1017,12 @@ export function ChatDashboard() {
       }
       if (typingTimer.current) clearTimeout(typingTimer.current);
       void supabase.removeChannel(channel);
-      if (channelRef.current === channel) channelRef.current = null;
+      if (chatChannelsRef.current.get(activeId) === channel) chatChannelsRef.current.delete(activeId);
+      if (typingAnnouncedRef.current === activeId) typingAnnouncedRef.current = null;
       setTyping(false);
       setOnline(false);
     };
-  }, [activeId, activePersonId, activePersonHidden, currentUserHidesOnline, currentUserId, isChatVisible, markConversationRead, realtimeRetry, recoverRealtime, refreshMessages, scheduleRealtimeReconnect, supabase, syncNewMessages]);
+  }, [activeId, activePersonId, activePersonHidden, currentUserHidesOnline, currentUserId, isChatVisible, markConversationRead, realtimeRetry, recoverRealtime, refreshMessages, scheduleRealtimeReconnect, supabase, syncNewMessages, updateRemoteTyping]);
 
   useEffect(() => {
     feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: "smooth" });
@@ -1002,23 +1112,61 @@ export function ChatDashboard() {
     if (accept) await openContact(contact.user_id);
   }
 
+  function publishMessageHint(message: Message) {
+    if (!supabase) return;
+    const hint = { conversation_id: message.conversation_id, message_id: message.id };
+    const chatChannel = chatChannelsRef.current.get(message.conversation_id);
+    if (chatChannel) {
+      void chatChannel.send({ type: "broadcast", event: "message_hint", payload: hint }).then((result) => {
+        if (result !== "ok") console.warn("Realtime chat message hint was not accepted.", result);
+      }).catch((caught: unknown) => console.warn("Could not broadcast a chat message hint.", caught));
+    }
+
+    const conversation = chatsRef.current.find((chat) => chat.conversation.id === message.conversation_id);
+    for (const recipient of conversation?.members ?? []) {
+      if (recipient.id === message.sender_id) continue;
+      void sendBroadcastEvent(supabase, `ziza:inbox:${recipient.id}`, "message_hint", hint)
+        .catch((caught: unknown) => console.warn("Could not broadcast an inbox message hint.", caught));
+    }
+  }
+
+  function clearLocalPreview(tempId: string) {
+    const previewUrl = localPreviewByTempRef.current.get(tempId);
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+      localPreviewUrlsRef.current.delete(previewUrl);
+      localPreviewByTempRef.current.delete(tempId);
+      setLocalPreviews((current) => {
+        const next = new Map(current);
+        next.delete(tempId);
+        return next;
+      });
+    }
+    setUploadProgress((current) => {
+      const next = new Map(current);
+      next.delete(tempId);
+      return next;
+    });
+  }
+
   async function persistMessage(message: MessageView) {
     if (!supabase || !message.tempId || pendingSendsRef.current.has(message.tempId)) return;
     const { tempId } = message;
     pendingSendsRef.current.add(tempId);
     upsertMessage({ ...message, status: "sending" });
     try {
-      const voiceFile = voiceFilesRef.current.get(tempId);
-      if (voiceFile && message.media_path && !uploadedVoicePathsRef.current.has(message.media_path)) {
+      const mediaFile = pendingMediaFilesRef.current.get(tempId);
+      if (mediaFile && message.media_path && !uploadedMediaPathsRef.current.has(message.media_path)) {
         const { error: uploadError } = await supabase.storage
-          .from("chat-media")
-          .upload(message.media_path, voiceFile, { contentType: voiceFile.type, upsert: false });
+          .from(message.media_bucket)
+          .upload(message.media_path, mediaFile, { contentType: mediaFile.type || "application/octet-stream", upsert: false });
         if (uploadError) {
           upsertMessage({ ...message, status: "failed" });
           setError(uploadError.message);
           return;
         }
-        uploadedVoicePathsRef.current.add(message.media_path);
+        uploadedMediaPathsRef.current.add(message.media_path);
+        setUploadProgress((current) => new Map(current).set(tempId, 100));
       }
       const { data, error: insertError } = await supabase.from("messages").insert({
         conversation_id: message.conversation_id,
@@ -1051,17 +1199,18 @@ export function ChatDashboard() {
       };
       upsertMessage(confirmed);
       updateConversationPreview(confirmed);
+      publishMessageHint(confirmed);
       if (confirmed.type !== "call") {
         void supabase.functions.invoke("send-push", {
           body: { kind: "message", message_id: confirmed.id },
         }).then(({ error: notificationError }) => {
-          if (notificationError) setError(`Message sent, but push delivery failed: ${notificationError.message}`);
+          if (notificationError) console.warn("Push delivery warning after message sent.", notificationError);
         }).catch((caught: unknown) => {
-          setError(`Message sent, but push delivery failed: ${caught instanceof Error ? caught.message : "Unknown notification error."}`);
+          console.warn("Push delivery warning after message sent.", caught);
         });
       }
-      voiceFilesRef.current.delete(tempId);
-      if (confirmed.media_path) uploadedVoicePathsRef.current.delete(confirmed.media_path);
+      pendingMediaFilesRef.current.delete(tempId);
+      if (confirmed.media_path) uploadedMediaPathsRef.current.delete(confirmed.media_path);
       if (confirmed.media_path) {
         try {
           const { data: signedUrl, error: signedUrlError } = await supabase.storage
@@ -1079,6 +1228,7 @@ export function ChatDashboard() {
           setError(caught instanceof Error ? caught.message : "Could not load the attachment.");
         }
       }
+      clearLocalPreview(tempId);
     } catch (caught) {
       upsertMessage({ ...message, status: "failed" });
       setError(caught instanceof Error ? caught.message : "Could not send the message.");
@@ -1143,42 +1293,11 @@ export function ChatDashboard() {
     const tempId = crypto.randomUUID();
     const safeName = file.name.replace(/[^A-Za-z0-9._-]/g, "_").slice(-90) || "attachment";
     const path = `${activeChat.conversation.id}/${profile.id}/${crypto.randomUUID()}-${safeName}`;
-
     const previewUrl = URL.createObjectURL(file);
     localPreviewUrlsRef.current.add(previewUrl);
+    localPreviewByTempRef.current.set(tempId, previewUrl);
     setLocalPreviews((current) => new Map(current).set(tempId, previewUrl));
     setUploadProgress((current) => new Map(current).set(tempId, 0));
-
-    let uploadFile = file;
-    if (type === "image" && file.size > 256 * 1024) {
-      try {
-        uploadFile = await compressImage(file, 1600, 0.8);
-      } catch {
-        uploadFile = file;
-      }
-    }
-
-    try {
-      const { error: uploadError } = await supabase.storage.from("chat-media").upload(path, uploadFile, { contentType: uploadFile.type || "application/octet-stream", upsert: false });
-      if (uploadError) {
-        setUploadProgress((current) => new Map(current).set(tempId, 100));
-        setSending(false);
-        setError(uploadError.message);
-        URL.revokeObjectURL(previewUrl);
-        localPreviewUrlsRef.current.delete(previewUrl);
-        setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
-        return;
-      }
-    } catch (caught) {
-      setUploadProgress((current) => new Map(current).set(tempId, 100));
-      setSending(false);
-      setError(caught instanceof Error ? caught.message : "Upload failed.");
-      URL.revokeObjectURL(previewUrl);
-      localPreviewUrlsRef.current.delete(previewUrl);
-      setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
-      return;
-    }
-    setUploadProgress((current) => new Map(current).set(tempId, 100));
 
     const optimistic: MessageView = {
       id: tempId,
@@ -1203,12 +1322,24 @@ export function ChatDashboard() {
     };
     upsertMessage(optimistic);
     updateConversationPreview(optimistic);
-    await persistMessage(optimistic);
-    setSending(false);
-    URL.revokeObjectURL(previewUrl);
-    localPreviewUrlsRef.current.delete(previewUrl);
-    setLocalPreviews((current) => { const next = new Map(current); next.delete(tempId); return next; });
-    setUploadProgress((current) => { const next = new Map(current); next.delete(tempId); return next; });
+    pendingMediaFilesRef.current.set(tempId, file);
+    try {
+      if (type === "image" && file.size > 256 * 1024) {
+        try {
+          pendingMediaFilesRef.current.set(tempId, await compressImage(file, 1600, 0.8));
+        } catch {
+          pendingMediaFilesRef.current.set(tempId, file);
+        }
+      }
+      await persistMessage(optimistic);
+      const current = messagesCacheRef.current.get(optimistic.conversation_id)
+        ?.find((message) => message.tempId === tempId);
+      if (current?.status !== "failed") {
+        clearLocalPreview(tempId);
+      }
+    } finally {
+      setSending(false);
+    }
   }
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -1316,7 +1447,7 @@ export function ChatDashboard() {
       read: false,
       status: "sending",
     };
-    voiceFilesRef.current.set(tempId, voiceDraft);
+    pendingMediaFilesRef.current.set(tempId, voiceDraft);
     voiceObjectUrlsRef.current.set(tempId, voiceDraftUrl);
     voiceDraftUrlRef.current = null;
     setVoiceDraft(null);
@@ -1368,11 +1499,40 @@ export function ChatDashboard() {
 
   function updateTyping(value: string) {
     setDraft(value);
-    if (!channelRef.current || !profile) return;
-    void channelRef.current.send({ type: "broadcast", event: "typing", payload: { user_id: profile.id, is_typing: true } });
+    if (!activeChat || !profile || !supabase) return;
+    const conversationId = activeChat.conversation.id;
+    const channel = chatChannelsRef.current.get(conversationId);
+    if (!channel) return;
+    void channel.send({ type: "broadcast", event: "typing", payload: { user_id: profile.id, is_typing: true } })
+      .catch((caught: unknown) => console.warn("Could not broadcast a typing indicator.", caught));
+    const recipients = activeChat.members.filter((member) => member.id !== profile.id);
+    if (typingAnnouncedRef.current !== conversationId) {
+      typingAnnouncedRef.current = conversationId;
+      for (const recipient of recipients) {
+        void sendBroadcastEvent(supabase, `ziza:inbox:${recipient.id}`, "typing", {
+          conversation_id: conversationId,
+          user_id: profile.id,
+          is_typing: true,
+        }).catch((caught: unknown) => console.warn("Could not broadcast an inbox typing indicator.", caught));
+      }
+    }
     if (typingTimer.current) clearTimeout(typingTimer.current);
     typingTimer.current = setTimeout(() => {
-      void channelRef.current?.send({ type: "broadcast", event: "typing", payload: { user_id: profile.id, is_typing: false } });
+      void chatChannelsRef.current.get(conversationId)?.send({
+        type: "broadcast",
+        event: "typing",
+        payload: { user_id: profile.id, is_typing: false },
+      }).catch((caught: unknown) => console.warn("Could not clear the typing indicator.", caught));
+      if (typingAnnouncedRef.current === conversationId) {
+        typingAnnouncedRef.current = null;
+        for (const recipient of recipients) {
+          void sendBroadcastEvent(supabase, `ziza:inbox:${recipient.id}`, "typing", {
+            conversation_id: conversationId,
+            user_id: profile.id,
+            is_typing: false,
+          }).catch((caught: unknown) => console.warn("Could not clear an inbox typing indicator.", caught));
+        }
+      }
     }, 1400);
   }
 
@@ -1566,7 +1726,23 @@ export function ChatDashboard() {
                     <span className="chat-row-main">
                       <span className="chat-row-line"><strong>{chat.title}</strong><time>{chat.lastMessage ? timeLabel(chat.lastMessage.created_at) : timeLabel(chat.conversation.created_at)}</time></span>
                       <span className="chat-preview">
-                        <span>{chat.lastMessage?.deleted_at ? "Message deleted" : chat.lastMessage?.body ?? (chat.lastMessage?.type === "voice" ? "🎙 Voice note" : chat.lastMessage?.type === "image" ? "📷 Photo" : chat.lastMessage?.type === "video" ? "🎬 Video" : chat.lastMessage?.type === "call" ? "☎ Call" : chat.lastMessage?.type === "document" ? "📎 Attachment" : "Say hello")}</span>
+                        <span>
+                          {typingConversations.has(chat.conversation.id)
+                            ? "Typing…"
+                            : chat.lastMessage?.deleted_at
+                              ? "Message deleted"
+                              : chat.lastMessage?.body ?? (chat.lastMessage?.type === "voice"
+                                ? "🎙 Voice note"
+                                : chat.lastMessage?.type === "image"
+                                  ? "📷 Photo"
+                                  : chat.lastMessage?.type === "video"
+                                    ? "🎬 Video"
+                                    : chat.lastMessage?.type === "call"
+                                      ? "☎ Call"
+                                      : chat.lastMessage?.type === "document"
+                                        ? "📎 Attachment"
+                                        : "Say hello")}
+                        </span>
                         <span className="preview-icons">
                           {streak.count > 0 && <span className={`streak-badge ${streak.warning ? "warning" : ""}`} title={streak.warning ? "Streak expires soon" : "Active streak"}><Flame size={12} />{streak.count}{streak.warning && <Clock3 size={10} />}</span>}
                           {chat.unread > 0 && <span className="unread-badge">{chat.unread > 99 ? "99+" : chat.unread}</span>}

@@ -142,20 +142,20 @@ Deno.serve(async (request) => {
     .neq("user_id", user.id);
   if (membersError) return jsonResponse({ error: "Could not load notification recipients." }, 500);
   const recipientIds = (members ?? []).map((member) => member.user_id);
-  if (!recipientIds.length) return jsonResponse({ sent: 0 });
-
-  const { data: tokens, error: tokenError } = await admin.from("push_tokens")
-    .select("user_id,token")
-    .in("user_id", recipientIds);
-  if (tokenError) return jsonResponse({ error: "Could not load push notification registrations." }, 500);
-  if (!tokens?.length) return jsonResponse({ sent: 0 });
+  if (!recipientIds.length) return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
 
   const projectId = Deno.env.get("FCM_PROJECT_ID");
   const clientEmail = Deno.env.get("FCM_CLIENT_EMAIL");
   const privateKey = Deno.env.get("FCM_PRIVATE_KEY");
   if (!projectId || !clientEmail || !privateKey) {
-    return jsonResponse({ error: "Firebase push credentials are not configured on the Supabase function." }, 503);
+    return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
   }
+
+  const { data: tokens, error: tokenError } = await admin.from("push_tokens")
+    .select("user_id,token")
+    .in("user_id", recipientIds);
+  if (tokenError) return jsonResponse({ error: "Could not load push notification registrations." }, 500);
+  if (!tokens?.length) return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
 
   try {
     const accessToken = await getFirebaseAccessToken(clientEmail, privateKey);
