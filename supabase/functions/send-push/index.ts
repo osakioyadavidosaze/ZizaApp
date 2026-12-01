@@ -142,20 +142,23 @@ Deno.serve(async (request) => {
     .neq("user_id", user.id);
   if (membersError) return jsonResponse({ error: "Could not load notification recipients." }, 500);
   const recipientIds = (members ?? []).map((member) => member.user_id);
-  if (!recipientIds.length) return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
+  if (!recipientIds.length) return jsonResponse({ ok: true, skipped: true });
 
   const projectId = Deno.env.get("FCM_PROJECT_ID");
   const clientEmail = Deno.env.get("FCM_CLIENT_EMAIL");
   const privateKey = Deno.env.get("FCM_PRIVATE_KEY");
   if (!projectId || !clientEmail || !privateKey) {
-    return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
+    return jsonResponse({ ok: true, skipped: true });
   }
 
   const { data: tokens, error: tokenError } = await admin.from("push_tokens")
     .select("user_id,token")
     .in("user_id", recipientIds);
+  if (tokenError && ["42P01", "PGRST205"].includes(tokenError.code)) {
+    return jsonResponse({ ok: true, skipped: true });
+  }
   if (tokenError) return jsonResponse({ error: "Could not load push notification registrations." }, 500);
-  if (!tokens?.length) return jsonResponse({ ok: true, skipped: "no_tokens_or_keys" });
+  if (!tokens?.length) return jsonResponse({ ok: true, skipped: true });
 
   try {
     const accessToken = await getFirebaseAccessToken(clientEmail, privateKey);

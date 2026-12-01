@@ -7,8 +7,9 @@ import type { Database } from "@/lib/database.types";
 
 type CallMode = "audio" | "video";
 type CallStatus = "idle" | "ringing" | "calling" | "connected";
+type CallConnectionStatus = "connecting" | "connected" | "reconnecting";
 type Signal = {
-  kind: "invite" | "accept" | "decline" | "offer" | "answer" | "ice" | "end";
+  kind: "invite" | "ready" | "accept" | "decline" | "offer" | "answer" | "ice" | "end";
   call_id: string;
   from_user_id: string;
   to_user_id: string;
@@ -18,11 +19,32 @@ type Signal = {
   candidate?: RTCIceCandidateInit;
 };
 
+function getIceServers(): RTCIceServer[] {
+  const iceServers: RTCIceServer[] = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+  ];
+  const turnUrls = (process.env.NEXT_PUBLIC_TURN_URL ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean);
+  const username = process.env.NEXT_PUBLIC_TURN_USERNAME;
+  const credential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
+
+  if (turnUrls.length) {
+    iceServers.push({
+      urls: turnUrls,
+      ...(username && credential ? { username, credential } : {}),
+    });
+  }
+  iceServers.push({ urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443"] });
+  return iceServers;
+}
+
 function isSignal(value: unknown): value is Signal {
   if (typeof value !== "object" || value === null) return false;
   const signal = value as Record<string, unknown>;
   return typeof signal.kind === "string"
-    && ["invite", "accept", "decline", "offer", "answer", "ice", "end"].includes(signal.kind)
+    && ["invite", "ready", "accept", "decline", "offer", "answer", "ice", "end"].includes(signal.kind)
     && typeof signal.call_id === "string"
     && typeof signal.from_user_id === "string"
     && typeof signal.to_user_id === "string";
@@ -74,17 +96,22 @@ async function sendCallNotification(
   }
 }
 
-function MediaTile({ stream, label, muted = false, audioOnly = false }: { stream: MediaStream; label: string; muted?: boolean; audioOnly?: boolean }) {
+function MediaTile({ stream, label, audioOnly = false, remote = false }: {
+  stream: MediaStream;
+  label: string;
+  audioOnly?: boolean;
+  remote?: boolean;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
   useEffect(() => {
-    if (videoRef.current) videoRef.current.srcObject = stream;
-    if (audioOnly && audioRef.current) audioRef.current.srcObject = stream;
-  }, [audioOnly, stream]);
+    if (videoRef.current) {
+      videoRef.current.srcObject = stream;
+      void videoRef.current.play().catch(() => {});
+    }
+  }, [stream]);
   return (
     <div className={`call-media-tile ${audioOnly ? "audio-only" : ""}`}>
-      {!audioOnly && <video ref={videoRef} autoPlay playsInline muted={muted} />}
-      <audio ref={audioRef} autoPlay playsInline muted={muted} />
+      {!audioOnly && <video className={remote ? "call-remote-video" : undefined} ref={videoRef} autoPlay playsInline muted />}
       {audioOnly && <span className="call-audio-avatar"><Phone size={24} /></span>}
       <span>{label}</span>
     </div>
@@ -105,6 +132,7 @@ export function CallControls({
   onError: (message: string) => void;
 }) {
   const [status, setStatus] = useState<CallStatus>("idle");
+  const [connectionStatus, setConnectionStatus] = useState<CallConnectionStatus>("connecting");
   const [mode, setMode] = useState<CallMode>("audio");
   const [callerName, setCallerName] = useState("A conversation member");
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
@@ -118,8 +146,13 @@ export function CallControls({
   const modeRef = useRef<CallMode>("audio");
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamsRef = useRef(new Map<string, MediaStream>());
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  const remoteAudioStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef(new Map<string, RTCPeerConnection>());
   const candidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
+  const readyPeersRef = useRef(new Set<string>());
+  const pendingAcceptsRef = useRef(new Map<string, Signal>());
   const initiatedRef = useRef(false);
   const callStartedAtRef = useRef<number | null>(null);
   const remoteIdsRef = useRef(new Set<string>());
@@ -128,6 +161,24 @@ export function CallControls({
   const changeStatus = useCallback((next: CallStatus) => {
     statusRef.current = next;
     setStatus(next);
+  }, []);
+
+  const updateConnectionStatus = useCallback(() => {
+    const peers = [...peersRef.current.values()];
+    const connected = peers.some((peer) => peer.connectionState === "connected"
+      || peer.iceConnectionState === "connected"
+      || peer.iceConnectionState === "completed");
+    const reconnecting = peers.some((peer) => peer.connectionState === "disconnected"
+      || peer.connectionState === "failed"
+      || peer.iceConnectionState === "disconnected"
+      || peer.iceConnectionState === "failed");
+    setConnectionStatus(connected ? "connected" : reconnecting ? "reconnecting" : "connecting");
+  }, []);
+
+  const resumeRemotePlayback = useCallback(() => {
+    if (remoteAudioRef.current) void remoteAudioRef.current.play().catch(() => {});
+    document.querySelectorAll<HTMLVideoElement>(".call-remote-video")
+      .forEach((video) => { void video.play().catch(() => {}); });
   }, []);
 
   const sendSignal = useCallback((signal: Omit<Signal, "from_user_id">) => {
@@ -139,6 +190,8 @@ export function CallControls({
       payload: { ...signal, from_user_id: currentUserId },
     }).then((result) => {
       if (result !== "ok") onError("Call signaling could not be delivered.");
+    }).catch((caught: unknown) => {
+      onError(caught instanceof Error ? caught.message : "Call signaling could not be delivered.");
     });
   }, [currentUserId, onError]);
 
@@ -147,28 +200,26 @@ export function CallControls({
     if (peer) {
       peer.ontrack = null;
       peer.onicecandidate = null;
+      peer.oniceconnectionstatechange = null;
       peer.onconnectionstatechange = null;
       peer.close();
       peersRef.current.delete(peerId);
     }
     candidatesRef.current.delete(peerId);
     remoteIdsRef.current.delete(peerId);
-    setRemoteStreams((current) => {
-      const next = { ...current };
-      delete next[peerId];
-      return next;
-    });
-  }, []);
+    remoteStreamsRef.current.delete(peerId);
+    setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
+    updateConnectionStatus();
+  }, [updateConnectionStatus]);
 
   const createPeer = useCallback((peerId: string) => {
     const existing = peersRef.current.get(peerId);
     if (existing) return existing;
-    const peer = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
+    const peer = new RTCPeerConnection({ iceServers: getIceServers() });
     peersRef.current.set(peerId, peer);
     remoteIdsRef.current.add(peerId);
-    localStreamRef.current?.getTracks().forEach((track) => peer.addTrack(track, localStreamRef.current!));
+    const localStream = localStreamRef.current;
+    localStream?.getTracks().forEach((track) => peer.addTrack(track, localStream));
     peer.onicecandidate = (event) => {
       if (event.candidate && callIdRef.current) {
         sendSignal({
@@ -180,15 +231,35 @@ export function CallControls({
       }
     };
     peer.ontrack = (event) => {
-      const stream = event.streams[0];
-      if (stream) setRemoteStreams((current) => ({ ...current, [peerId]: stream }));
+      if (event.track.kind === "audio") {
+        const audioStream = remoteAudioStreamRef.current ?? new MediaStream();
+        if (!audioStream.getTracks().some((track) => track.id === event.track.id)) {
+          audioStream.addTrack(event.track);
+        }
+        remoteAudioStreamRef.current = audioStream;
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = audioStream;
+          void remoteAudioRef.current.play().catch(() => {});
+        }
+      }
+      const existingStream = remoteStreamsRef.current.get(peerId);
+      const stream = event.streams[0] ?? existingStream ?? new MediaStream();
+      if (!event.streams[0] && !stream.getTracks().some((track) => track.id === event.track.id)) {
+        stream.addTrack(event.track);
+      }
+      remoteStreamsRef.current.set(peerId, stream);
+      setRemoteStreams(Object.fromEntries(remoteStreamsRef.current));
+      resumeRemotePlayback();
     };
+    peer.oniceconnectionstatechange = updateConnectionStatus;
     peer.onconnectionstatechange = () => {
       if (peer.connectionState === "connected") changeStatus("connected");
-      if (peer.connectionState === "failed" || peer.connectionState === "closed") closePeer(peerId);
+      updateConnectionStatus();
+      if (peer.connectionState === "closed") closePeer(peerId);
     };
+    updateConnectionStatus();
     return peer;
-  }, [changeStatus, closePeer, sendSignal]);
+  }, [changeStatus, closePeer, resumeRemotePlayback, sendSignal, updateConnectionStatus]);
 
   const [cameraBlocked, setCameraBlocked] = useState(false);
   const [audioOnlyFallback, setAudioOnlyFallback] = useState(false);
@@ -255,28 +326,54 @@ export function CallControls({
       });
       if (insertError) onError(`Call ended, but its history could not be saved: ${insertError.message}`);
     }
-    peersRef.current.forEach((peer) => peer.close());
-    peersRef.current.clear();
-    candidatesRef.current.clear();
-    remoteIdsRef.current.clear();
-    localStreamRef.current?.getTracks().forEach((track) => track.stop());
-    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     peersRef.current.forEach((peer) => {
       peer.ontrack = null;
       peer.onicecandidate = null;
+      peer.oniceconnectionstatechange = null;
       peer.onconnectionstatechange = null;
+      peer.close();
     });
+    peersRef.current.clear();
+    candidatesRef.current.clear();
+    remoteIdsRef.current.clear();
+    readyPeersRef.current.clear();
+    pendingAcceptsRef.current.clear();
+    remoteStreamsRef.current.clear();
+    remoteAudioStreamRef.current = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    localStreamRef.current?.getTracks().forEach((track) => track.stop());
+    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
     screenStreamRef.current = null;
     callIdRef.current = "";
     callStartedAtRef.current = null;
     initiatedRef.current = false;
     setRemoteStreams({});
+    setConnectionStatus("connecting");
     setMuted(false);
     setCameraOn(true);
     setSharingScreen(false);
     changeStatus("idle");
   }, [changeStatus, conversationId, currentUserId, onError, sendSignal, supabase]);
+
+  const sendPeerOffer = useCallback(async (signal: Signal) => {
+    const peer = createPeer(signal.from_user_id);
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    sendSignal({
+      kind: "offer",
+      call_id: signal.call_id,
+      to_user_id: signal.from_user_id,
+      description: peer.localDescription ?? offer,
+    });
+  }, [createPeer, sendSignal]);
+
+  const flushCandidates = useCallback(async (peerId: string, peer: RTCPeerConnection) => {
+    if (!peer.remoteDescription) return;
+    const queued = candidatesRef.current.get(peerId) ?? [];
+    candidatesRef.current.delete(peerId);
+    for (const candidate of queued) await peer.addIceCandidate(candidate);
+  }, []);
 
   const handleSignal = useCallback(async (value: unknown) => {
     if (!isSignal(value) || value.from_user_id === currentUserId) return;
@@ -287,23 +384,34 @@ export function CallControls({
       callIdRef.current = signal.call_id;
       modeRef.current = signal.mode;
       initiatedRef.current = false;
+      remoteIdsRef.current.add(signal.from_user_id);
       setMode(signal.mode);
       setCallerName(signal.from_name ?? "A conversation member");
       changeStatus("ringing");
+      sendSignal({ kind: "ready", call_id: signal.call_id, to_user_id: signal.from_user_id });
       return;
     }
     if (signal.call_id !== callIdRef.current) return;
+    if (signal.kind === "ready" && initiatedRef.current) {
+      readyPeersRef.current.add(signal.from_user_id);
+      const pendingAccept = pendingAcceptsRef.current.get(signal.from_user_id);
+      if (pendingAccept) {
+        pendingAcceptsRef.current.delete(signal.from_user_id);
+        try {
+          await sendPeerOffer(pendingAccept);
+        } catch (caught) {
+          onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
+        }
+      }
+      return;
+    }
     if (signal.kind === "accept" && initiatedRef.current) {
+      if (!readyPeersRef.current.has(signal.from_user_id)) {
+        pendingAcceptsRef.current.set(signal.from_user_id, signal);
+        return;
+      }
       try {
-        const peer = createPeer(signal.from_user_id);
-        const offer = await peer.createOffer();
-        await peer.setLocalDescription(offer);
-        sendSignal({
-          kind: "offer",
-          call_id: signal.call_id,
-          to_user_id: signal.from_user_id,
-          description: peer.localDescription ?? offer,
-        });
+        await sendPeerOffer(signal);
       } catch (caught) {
         onError(caught instanceof Error ? caught.message : "Could not start the peer connection.");
       }
@@ -321,9 +429,7 @@ export function CallControls({
       try {
         const peer = createPeer(signal.from_user_id);
         await peer.setRemoteDescription(signal.description);
-        const queued = candidatesRef.current.get(signal.from_user_id) ?? [];
-        for (const candidate of queued) await peer.addIceCandidate(candidate);
-        candidatesRef.current.delete(signal.from_user_id);
+        await flushCandidates(signal.from_user_id, peer);
         const answer = await peer.createAnswer();
         await peer.setLocalDescription(answer);
         sendSignal({
@@ -341,23 +447,30 @@ export function CallControls({
     if (signal.kind === "answer" && signal.description) {
       const peer = peersRef.current.get(signal.from_user_id);
       if (peer) {
-        await peer.setRemoteDescription(signal.description);
-        const queued = candidatesRef.current.get(signal.from_user_id) ?? [];
-        for (const candidate of queued) await peer.addIceCandidate(candidate);
-        candidatesRef.current.delete(signal.from_user_id);
+        try {
+          await peer.setRemoteDescription(signal.description);
+          await flushCandidates(signal.from_user_id, peer);
+        } catch (caught) {
+          onError(caught instanceof Error ? caught.message : "Could not finish connecting the call.");
+        }
       }
       return;
     }
     if (signal.kind === "ice" && signal.candidate) {
       const peer = peersRef.current.get(signal.from_user_id);
-      if (peer?.remoteDescription) await peer.addIceCandidate(signal.candidate);
-      else {
+      if (peer?.remoteDescription) {
+        try {
+          await peer.addIceCandidate(signal.candidate);
+        } catch (caught) {
+          onError(caught instanceof Error ? caught.message : "Could not add a network candidate.");
+        }
+      } else {
         const queued = candidatesRef.current.get(signal.from_user_id) ?? [];
         queued.push(signal.candidate);
         candidatesRef.current.set(signal.from_user_id, queued);
       }
     }
-  }, [changeStatus, createPeer, currentUserId, finishCall, onError, sendSignal]);
+  }, [changeStatus, createPeer, currentUserId, finishCall, flushCandidates, onError, sendPeerOffer, sendSignal]);
 
   signalHandlerRef.current = (value) => { void handleSignal(value); };
 
@@ -406,6 +519,8 @@ export function CallControls({
       screenStreamRef.current?.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
       screenStreamRef.current = null;
+      remoteAudioStreamRef.current = null;
+      if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
       if (channelRef.current) {
         void supabase.removeChannel(channelRef.current);
         channelRef.current = null;
@@ -427,6 +542,9 @@ export function CallControls({
       callIdRef.current = crypto.randomUUID();
       callStartedAtRef.current = Date.now();
       initiatedRef.current = true;
+      readyPeersRef.current.clear();
+      pendingAcceptsRef.current.clear();
+      setConnectionStatus("connecting");
       changeStatus("calling");
       for (const member of members) {
         sendSignal({
@@ -451,9 +569,9 @@ export function CallControls({
       void supabase.functions.invoke("send-push", {
         body: { kind: "call", conversation_id: conversationId, call_id: callIdRef.current },
       }).then(({ error: notificationError }) => {
-        if (notificationError) onError(`Call started, but push delivery failed: ${notificationError.message}`);
+        if (notificationError) console.warn("Push delivery warning after call started.", notificationError);
       }).catch((caught: unknown) => {
-        onError(`Call started, but push delivery failed: ${caught instanceof Error ? caught.message : "Unknown notification error."}`);
+        console.warn("Push delivery warning after call started.", caught);
       });
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Could not start the call.");
@@ -463,9 +581,14 @@ export function CallControls({
 
   async function acceptCall() {
     if (statusRef.current !== "ringing" || !callIdRef.current) return;
+    if (!channelReady) {
+      onError("Call signaling is reconnecting. Wait a moment before accepting.");
+      return;
+    }
     try {
       await getLocalStream(modeRef.current);
       callStartedAtRef.current = Date.now();
+      setConnectionStatus("connecting");
       changeStatus("calling");
       const callerId = remoteIdsRef.current.values().next().value as string | undefined;
       sendSignal({
@@ -545,20 +668,34 @@ export function CallControls({
     }
   }
 
+  const connectionLabel = connectionStatus === "connected"
+    ? "Connected"
+    : connectionStatus === "reconnecting"
+      ? "Reconnecting network..."
+      : "Connecting...";
+
   return (
     <>
       <button className="icon-button" title="Start voice call" disabled={!channelReady || status !== "idle"} onClick={() => void startCall("audio")}><Phone size={16} /></button>
       <button className="icon-button" title="Start video call" disabled={!channelReady || status !== "idle"} onClick={() => void startCall("video")}><Video size={16} /></button>
       {status !== "idle" && (
         <div className="call-overlay" role="dialog" aria-modal="true" aria-label="Voice and video call">
-          <section className="call-card">
+          <section className="call-card" onClickCapture={resumeRemotePlayback}>
+            <audio className="call-remote-audio" ref={remoteAudioRef} autoPlay playsInline />
             <header className="call-card-head">
-              <div><span className="auth-kicker">{status === "ringing" ? "INCOMING CALL" : status === "connected" ? "CONNECTED" : "CALLING"}</span><h2>{status === "ringing" ? callerName : audioOnlyFallback ? "Voice call (no camera found)" : mode === "video" ? "Video call" : "Voice call"}</h2>{cameraBlocked && <span className="call-note" style={{ marginTop: 4, fontSize: 10, color: "#fb7185" }}>No camera found — running audio-only</span>}</div>
+              <div>
+                <span className="auth-kicker">{status === "ringing" ? "INCOMING CALL" : status === "connected" ? "CONNECTED" : "CALLING"}</span>
+                <h2>{status === "ringing" ? callerName : audioOnlyFallback ? "Voice call (no camera found)" : mode === "video" ? "Video call" : "Voice call"}</h2>
+                <span className={`call-connection-status ${connectionStatus}`} role="status" aria-live="polite">
+                  <i aria-hidden="true" />{connectionLabel}
+                </span>
+                {cameraBlocked && <span className="call-note" style={{ marginTop: 4, fontSize: 10, color: "#fb7185" }}>No camera found — running audio-only</span>}
+              </div>
               <button className="icon-button" type="button" aria-label="Close call panel" onClick={() => void finishCall(true, initiatedRef.current)}><X size={17} /></button>
             </header>
             <div className="call-media-grid">
-              {status !== "ringing" && localStreamRef.current && mode === "video" && <MediaTile stream={localStreamRef.current} label="You" muted />}
-              {Object.entries(remoteStreams).map(([peerId, stream]) => <MediaTile key={peerId} stream={stream} label={peerId === callerName ? callerName : "Participant"} audioOnly={!stream.getVideoTracks().length} />)}
+              {status !== "ringing" && localStreamRef.current && mode === "video" && <MediaTile stream={localStreamRef.current} label="You" />}
+              {Object.entries(remoteStreams).map(([peerId, stream]) => <MediaTile key={peerId} stream={stream} label={peerId === callerName ? callerName : "Participant"} audioOnly={!stream.getVideoTracks().length} remote />)}
               {status === "ringing" && <div className="call-ringing"><Phone size={25} /><span>{callerName} is calling you</span></div>}
               {status === "calling" && !Object.keys(remoteStreams).length && <div className="call-ringing"><span className="button-spinner" /><span>Waiting for participants…</span></div>}
             </div>
@@ -566,7 +703,7 @@ export function CallControls({
               {status === "ringing" ? (
                 <>
                   <button className="secondary-button call-decline" type="button" onClick={declineCall}><PhoneOff size={16} /> Decline</button>
-                  <button className="primary-button call-accept" type="button" onClick={() => void acceptCall()}><Phone size={16} /> Accept</button>
+                  <button className="primary-button call-accept" type="button" disabled={!channelReady} onClick={() => void acceptCall()}><Phone size={16} /> Accept</button>
                 </>
               ) : (
                 <>
