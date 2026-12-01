@@ -8,7 +8,7 @@ import React from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowLeft, ArrowRight, Check, CheckCheck, Clock3, FileText,
-  ChevronLeft, ChevronRight, HardDrive, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
+  ChevronLeft, ChevronRight, HardDrive, LogOut, MessageCircle, MoreHorizontal, Paperclip, Pause, Play, Plus, Phone,
   Search, Send, Settings2, ShieldBan, Smile, Sparkles, Sticker, UsersRound, X, Mic, Square, Copy, Crown,
 } from "lucide-react";
 import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
@@ -2042,7 +2042,6 @@ export function ChatDashboard() {
                   </>
                 )}
               </form>
-              <div className="composer-caption">{recording ? "Cancel or stop to preview your voice note" : voiceDraft ? "Preview your voice note before sending" : "Enter to send · Shift + Enter for a new line"}<span><LockKeyhole size={10} /> Private conversation</span></div>
             </div>
           </>
         )}
