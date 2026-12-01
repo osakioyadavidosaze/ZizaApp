@@ -10,3 +10,6 @@ android/gradle/gradle-daemon-jvm.properties
 .env*
 !.env.local.example
 *.tsbuildinfo
+
+dist/
+dist-v110/
