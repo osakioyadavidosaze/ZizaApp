@@ -26,6 +26,14 @@ type PaystackOptions = {
 };
 type Availability = { state: "empty" | "checking" | "available" | "taken" | "error"; message: string };
 
+function getPaystackEmail(email: string | null | undefined, username: string) {
+  const normalizedEmail = email?.trim();
+  if (normalizedEmail && !normalizedEmail.toLowerCase().endsWith(".invalid")) return normalizedEmail;
+
+  const cleanUsername = username.replace(/[^a-zA-Z0-9]/g, "") || "user";
+  return `${cleanUsername}@zizaapp.com`;
+}
+
 declare global {
   interface Window {
     PaystackPop?: new () => { newTransaction: (options: PaystackOptions) => void };
@@ -121,7 +129,7 @@ export function ProUpgradeModal({
       if (!active) return;
       setUser({
         id: data.user.id,
-        email: data.user.email || `${profile.username}@zizaapp.com`,
+        email: getPaystackEmail(data.user.email, profile.username),
         username: profile.username,
       });
       setCheckoutReady(true);
